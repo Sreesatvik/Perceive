@@ -109,6 +109,66 @@ document.getElementById('run-btn').addEventListener('click', async () => {
   );
 });
 
+// Local-only on-screen value relay — separate feature from Run Task above.
+// Explicit, opt-in only: this is the ONLY thing that ever sends
+// GET_DETECTED_VALUES; it's a plain popup button click, exactly the same
+// kind of user gesture that already grants chrome.tabs.captureVisibleTab's
+// activeTab permission for RUN_TASK's own capture calls — no separate or
+// weaker consent path. The response is rendered directly in this popup
+// and never touches chrome.storage.sync, a network call, or the RUN_TASK/
+// LLM flow at all. See orchestrator.js's `lastDetectedValues` and the
+// GET_DETECTED_VALUES handler for the content-script side of this.
+const showDetectedValuesBtn = document.getElementById('show-detected-values-btn');
+if (showDetectedValuesBtn) {
+  showDetectedValuesBtn.addEventListener('click', async () => {
+    const resultEl = document.getElementById('detected-values-result');
+    if (!resultEl) return;
+
+    resultEl.textContent = 'Detecting…';
+    showDetectedValuesBtn.disabled = true;
+
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      chrome.tabs.sendMessage(tab.id, { type: 'GET_DETECTED_VALUES' }, (response) => {
+        showDetectedValuesBtn.disabled = false;
+
+        if (chrome.runtime.lastError) {
+          const errorMessage = chrome.runtime.lastError.message;
+          if (isNoContentScriptError(errorMessage) && isKnownRestrictedUrl(tab.url)) {
+            resultEl.textContent = "⚠ Perceive can't run on this page.";
+          } else if (isNoContentScriptError(errorMessage)) {
+            resultEl.textContent = '⚠ Try refreshing the page and clicking again.';
+          } else {
+            resultEl.textContent = '⚠ ' + errorMessage;
+          }
+          return;
+        }
+
+        if (!response || !response.success) {
+          resultEl.textContent = '⚠ ' + ((response && response.error) || 'Could not detect a value on this page.');
+          return;
+        }
+
+        if (!response.values || response.values.length === 0) {
+          resultEl.textContent = 'No on-screen value detected on this page.';
+          return;
+        }
+
+        resultEl.textContent = '';
+        for (const v of response.values) {
+          const line = document.createElement('div');
+          line.className = 'detected-value-line';
+          line.textContent = v.text;
+          resultEl.appendChild(line);
+        }
+      });
+    } catch (err) {
+      showDetectedValuesBtn.disabled = false;
+      resultEl.textContent = '⚠ ' + err.message;
+    }
+  });
+}
+
 // A running task can finish with an UNRESOLVED_SENSITIVE_REFERENCE reason
 // when the instruction implies a login but no credential value could be
 // found. Rather than silently proceeding with an ambiguous instruction

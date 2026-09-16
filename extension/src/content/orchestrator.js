@@ -35,6 +35,23 @@ import { summarizeVisionStatus, countFindings, summarizeRawPiiStatus } from '../
 // prefixed console.error() failure messages from the outside.
 let lastVisionStatus = { faceDetectionFailed: false, ocrFailed: false };
 
+// Local-only on-screen value relay (separate feature, NOT part of the
+// redaction/network pipeline below). Holds the raw text OCR recognized on
+// the most recent capture — e.g. a canvas-rendered balance with zero DOM
+// presence — so the popup can show it to the user on explicit request
+// (GET_DETECTED_VALUES, see the chrome.runtime.onMessage listener at the
+// bottom of this file). Populated directly from ocrLines inside
+// buildSanitizedPayload(), ONE LINE before that same data is handed to
+// processPageForRedaction() — i.e. this reads the raw vision output
+// itself, not anything processPageForRedaction() returns, so this holder
+// is never derived from (and can never leak into) redacted_regions or
+// dom_summary. Never read by buildSanitizedPayload()'s own return value,
+// never added to the `payload` object sent via SEND_PAYLOAD, never passed
+// to anything in dev2/ or server/. See
+// tests/test-detected-values-relay.js for the regression test proving
+// this stays true.
+let lastDetectedValues = [];
+
 const IS_TEST_MODE = typeof window !== 'undefined' && window.__PERCEIVE_TEST_MODE__ === true;
 
 const USE_MOCK_CAPTURE = false; // set true only for local headless testing
@@ -146,6 +163,37 @@ async function captureRealTabState(sessionId, stepNumber) {
 }
 
 /**
+ * Local-only on-screen value relay — fresh-capture path. Used when the
+ * popup requests GET_DETECTED_VALUES and no step has run yet this page
+ * load (lastDetectedValues is still empty). Reuses captureOnce()/runOcr()
+ * directly — the SAME local, already-consent-gated capture primitives the
+ * normal task loop uses (this only runs from a popup button click, which
+ * is itself the user gesture that grants chrome.tabs.captureVisibleTab's
+ * `activeTab` permission for this tab — no separate or weaker gate).
+ * Deliberately bypasses getVaultForSession()/tokenizeCredentialsInInstruction()/
+ * processPageForRedaction() entirely — this path has no task instruction,
+ * no session, and no payload to build; it only ever produces the same
+ * lastDetectedValues shape buildSanitizedPayload() populates during a real
+ * task step.
+ */
+async function captureAndDetectValuesOnDemand() {
+  const { snapshot } = await captureOnce('local-value-relay', 0);
+  if (!snapshot || snapshot.success === false || !snapshot.canvas) {
+    return [];
+  }
+
+  const ocrResults = await runOcr(snapshot.canvas);
+  lastDetectedValues = Array.isArray(ocrResults)
+    ? ocrResults.filter((l) => l && l.text).map((l) => ({
+        text: l.text,
+        bounding_box: l.bounding_box,
+        confidence: l.confidence,
+      }))
+    : [];
+  return lastDetectedValues;
+}
+
+/**
  * Finds credential-like values in the raw task instruction (e.g. username 'X',
  * password 'Y') and replaces them with vault-backed semantic tokens BEFORE the
  * instruction is ever sent to the backend/LLM. This ensures raw credentials
@@ -234,6 +282,22 @@ async function buildSanitizedPayload(snapshot, sessionId, taskInstruction, stepN
   });
   mark('perceive:step:vision-total:end');
   measure('perceive:step:vision-total', 'perceive:step:vision-total:start', 'perceive:step:vision-total:end');
+
+  // Local-only value relay: capture the RAW ocrLines text here, before
+  // processPageForRedaction() (next) ever sees it. This is intentionally
+  // read from the same source variable the redaction pipeline is ABOUT to
+  // consume, not from anything that pipeline returns — see
+  // `lastDetectedValues`'s own comment above for why that ordering is the
+  // whole point. Only text/bounding_box/confidence — never anything
+  // touching credentials/vault, which never appear in ocrLines to begin
+  // with (that's a DOM-only concept, see tokenizeCredentialsInInstruction).
+  lastDetectedValues = Array.isArray(ocrLines)
+    ? ocrLines.filter((l) => l && l.text).map((l) => ({
+        text: l.text,
+        bounding_box: l.bounding_box,
+        confidence: l.confidence,
+      }))
+    : [];
 
   // Phase 3.2: a confidence boost only, never a bypass — DOM+vision
   // detection above still runs in full regardless of what this returns.
@@ -1015,5 +1079,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     });
     sendResponse({ started: true });
     return true;
+  }
+
+  // Local-only on-screen value relay: popup-initiated, explicit request
+  // only — never sent automatically during RUN_TASK or any other flow. See
+  // lastDetectedValues' own comment above for the full separation
+  // guarantee. Returns the last captured values if a task step has already
+  // run on this page; otherwise runs one fresh, on-demand capture+OCR pass
+  // (captureAndDetectValuesOnDemand()) so the feature works standalone,
+  // without requiring a task to have run first.
+  if (message.type === 'GET_DETECTED_VALUES') {
+    (async () => {
+      try {
+        const values = lastDetectedValues.length > 0
+          ? lastDetectedValues
+          : await captureAndDetectValuesOnDemand();
+        sendResponse({ success: true, values });
+      } catch (err) {
+        console.error('[Orchestrator] GET_DETECTED_VALUES failed:', err);
+        sendResponse({ success: false, error: err.message });
+      }
+    })();
+    return true; // keep the message channel open for the async sendResponse above
   }
 });

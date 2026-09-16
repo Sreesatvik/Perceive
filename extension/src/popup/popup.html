@@ -75,6 +75,28 @@
     }
     #save-key-btn:hover { background: #34373d; }
     #key-status { margin-top: 4px; color: #7fd77f; }
+    #show-detected-values-btn {
+      background: #2a2d33;
+      margin-top: 6px;
+      font-size: 11px;
+      padding: 6px;
+    }
+    #show-detected-values-btn:hover { background: #34373d; }
+    #detected-values-result {
+      margin-top: 8px;
+      font-size: 11px;
+      color: #eaeaea;
+      background: #262626;
+      border-radius: 4px;
+      padding: 8px;
+    }
+    #detected-values-result:empty { display: none; }
+    #detected-values-result .detected-value-line {
+      padding: 3px 0;
+      border-bottom: 1px solid #3a3a3a;
+      word-break: break-word;
+    }
+    #detected-values-result .detected-value-line:last-child { border-bottom: none; }
   </style>
 </head>
 <body>
@@ -84,6 +106,18 @@
   <button id="run-btn">Run Task</button>
   <button id="dashboard-btn">Open audit dashboard</button>
   <div class="status" id="status">● Extension active</div>
+  <!--
+    Local-only on-screen value relay (separate feature from Run Task
+    above). Explicit, opt-in only: clicking this is the ONLY thing that
+    triggers GET_DETECTED_VALUES — it never fires during RUN_TASK or any
+    other flow. Shows whatever the vision/OCR channel most recently read
+    off the current page (e.g. a canvas-rendered balance with no DOM
+    presence) DIRECTLY in this popup; never sent to the backend/LLM — see
+    orchestrator.js's `lastDetectedValues` for the full separation
+    guarantee this relies on.
+  -->
+  <button id="show-detected-values-btn">Show detected value</button>
+  <div id="detected-values-result"></div>
   <details id="settings-details">
     <summary>Backend settings</summary>
     <input type="password" id="api-key-input" placeholder="Backend API key (X-API-Key)">
