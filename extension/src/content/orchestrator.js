@@ -2,7 +2,7 @@ import { executeAction } from './actionExecutor.js';
 import { requiresConfirmation, requestConfirmation } from './confirmationUI.js';
 import { startMutationTracking, stopMutationTracking } from './domIndex.js';
 import { checkInstructionCoverageAgainstDom } from './taskCompletionCoverage.js';
-import { RETRY_CONFIG } from '../shared/constants.js';
+import { RETRY_CONFIG, SEND_PAYLOAD_TIMEOUT_MS } from '../shared/constants.js';
 
 import { getVaultForSession, endSession } from '../../dev2/session-vault-manager.js';
 import { processPageForRedaction } from '../../dev2/redaction-engine.js';
@@ -529,16 +529,26 @@ const delay = ms => new Promise(res => setTimeout(res, ms));
  * Wraps chrome.runtime.sendMessage in a Promise.
  * Falls back to null if chrome runtime is unavailable (test harness).
  *
- * Raced against RETRY_CONFIG.STEP_TIMEOUT_MS: chrome.runtime.sendMessage's
- * callback is never guaranteed to fire (e.g. the MV3 background service
- * worker terminates mid-flight), so without an explicit timeout an
+ * Raced against a per-message-type ceiling: chrome.runtime.sendMessage's
+ * callback is never guaranteed to fire in a bounded time (the response
+ * genuinely never arriving — for whatever reason, not asserted here — is
+ * one real possibility among others, e.g. an ordinarily slow backend/LLM
+ * call; see SEND_PAYLOAD_TIMEOUT_MS's own comment in constants.js for why
+ * SEND_PAYLOAD specifically needed a materially longer budget than a
+ * simple local IPC round trip), so without an explicit timeout an
  * unresolved call here hangs the caller — and everything upstream of it
- * (the step retry loop, the whole task) — forever. On timeout this rejects
+ * (the step retry loop, the whole task) — forever. Most message types use
+ * RETRY_CONFIG.STEP_TIMEOUT_MS; SEND_PAYLOAD uses SEND_PAYLOAD_TIMEOUT_MS
+ * instead — see getTimeoutForMessage() below. On timeout this rejects
  * with a normal Error, so it flows through the exact same catch/backoff
  * path (RETRY_CONFIG.POST_FAILURE_RETRY_DELAY_MS, then a string `reason` on
  * exhaustion) as every other step failure — see the catch block in
  * runTaskLoop below.
  */
+function getTimeoutForMessage(message) {
+  return message && message.type === 'SEND_PAYLOAD' ? SEND_PAYLOAD_TIMEOUT_MS : RETRY_CONFIG.STEP_TIMEOUT_MS;
+}
+
 function sendMessageAsync(message) {
   return new Promise((resolve, reject) => {
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
@@ -546,15 +556,16 @@ function sendMessageAsync(message) {
       return;
     }
 
+    const timeoutMs = getTimeoutForMessage(message);
     let settled = false;
     const timeoutId = setTimeout(() => {
       if (settled) return;
       settled = true;
       reject(new Error(
-        `No response to "${message.type}" after ${RETRY_CONFIG.STEP_TIMEOUT_MS}ms ` +
+        `No response to "${message.type}" after ${timeoutMs}ms ` +
         `(background service worker may have terminated mid-flight)`
       ));
-    }, RETRY_CONFIG.STEP_TIMEOUT_MS);
+    }, timeoutMs);
 
     chrome.runtime.sendMessage(message, (response) => {
       if (settled) return; // already timed out — ignore a late-arriving response
