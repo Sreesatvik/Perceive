@@ -59,7 +59,7 @@ runTestCase('A real jsdom page with a long scrollable form: the SAME querySelect
 
   // This mirrors orchestrator.js's captureOnce() collection line exactly:
   // `Array.from(document.querySelectorAll(...)).filter((el) => isRectInViewport(el.getBoundingClientRect(), W, H))`
-  const elements = Array.from(document.querySelectorAll('input, button, select, textarea'))
+  const elements = Array.from(document.querySelectorAll('input, button, select, textarea, a[href]'))
     .filter((el) => isRectInViewport(el.getBoundingClientRect(), VIEWPORT_W, VIEWPORT_H));
 
   assert.deepStrictEqual(elements.map((el) => el.id), ['name', 'email']);
@@ -71,7 +71,7 @@ runTestCase('An SPA drawer/menu positioned off-canvas (large negative left) is e
   document.getElementById('visible-btn').getBoundingClientRect = () => ({ left: 10, top: 10, right: 100, bottom: 40 });
   document.getElementById('offcanvas-btn').getBoundingClientRect = () => ({ left: -9999, top: 10, right: -9899, bottom: 40 });
 
-  const elements = Array.from(document.querySelectorAll('input, button, select, textarea'))
+  const elements = Array.from(document.querySelectorAll('input, button, select, textarea, a[href]'))
     .filter((el) => isRectInViewport(el.getBoundingClientRect(), VIEWPORT_W, VIEWPORT_H));
 
   assert.deepStrictEqual(elements.map((el) => el.id), ['visible-btn']);

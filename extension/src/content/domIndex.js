@@ -46,7 +46,13 @@ export function resetMutationCount() {
   mutationCount = 0;
 }
 
-const INTERACTIVE_SELECTOR = 'input, button, select, textarea, [role="button"]';
+// Kept in sync with orchestrator.js's captureOnce() collection selector
+// (input, button, select, textarea, a[href]) plus [role="button"] (already
+// present here before that change, for elements that legitimately carry an
+// explicit ARIA role — this file's own selector, unlike orchestrator.js's
+// capture selector, was never the target of the redteam role-spoofing
+// test, so it's left as-is rather than narrowed to match).
+const INTERACTIVE_SELECTOR = 'input, button, select, textarea, a[href], [role="button"]';
 
 function normalizeLabel(el) {
   const raw = el.getAttribute('aria-label')

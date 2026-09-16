@@ -107,7 +107,19 @@ async function captureOnce(sessionId, stepNumber) {
   // visible, with a bounding_box the screenshot canvas never drew anything
   // at. See dev2/dom-heuristics.js's isRectInViewport for the pure
   // predicate and extension/tests/test-dom-index.js for its test.
-  const elements = Array.from(document.querySelectorAll('input, button, select, textarea'))
+  //
+  // Real bug found live: a plain <a href> (e.g. a nav link, "Go to
+  // Profile") was never collected at all — the LLM had zero targets on any
+  // page whose only affordance was a link, permanently stuck until
+  // max_retries_exceeded. Added `a[href]` (an anchor with no real href is
+  // not a navigable target — deliberately excluded). Kept narrow:
+  // `[role="button"]` and `[onclick]` are deliberately NOT included here —
+  // both would reopen exactly the spoofing vector
+  // test-redteam-hidden-injection.js's "collection is tag-based, not
+  // role-based" guarantee exists to block (a hidden/injected element
+  // claiming an interactive role becoming a real target). No bare
+  // <div>/<span> is ever collected regardless of role/onclick.
+  const elements = Array.from(document.querySelectorAll('input, button, select, textarea, a[href]'))
     .filter((el) => isRectInViewport(el.getBoundingClientRect(), window.innerWidth, window.innerHeight));
   const domSnapshotTime = Date.now();
 

@@ -127,6 +127,24 @@ export function classifyElement(el) {
     };
   }
 
+  // Same treatment for navigable links (<a href>, added when orchestrator.js's
+  // capture selector was extended to collect them — a link's own visible
+  // text IS its label, same as a button's; getNearbyLabelText() below
+  // (built for <label>-associated form fields) would instead walk past it
+  // looking for a <label for>/sibling text and land on nothing useful for
+  // a nav link. Same aria-label-priority security reasoning as the button
+  // branch above applies here too.
+  if (tag === 'a') {
+    const ariaLabel = el.getAttribute('aria-label');
+    return {
+      tag: 'a',
+      role: 'link',
+      label_text: (ariaLabel && ariaLabel.trim()) || el.innerText || el.textContent || null,
+      is_sensitive: false,
+      sensitivity_type: null
+    };
+  }
+
   const label_text = getNearbyLabelText(el);
   const elText = (el.innerText || el.textContent || '').trim();
 
