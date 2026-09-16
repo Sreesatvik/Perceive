@@ -1,8 +1,13 @@
 import { classifyElement } from './dom-heuristics.js';
 import { detectPII } from './pii-patterns.js';
 
-const TIER_1_TYPES = new Set(['PASSWORD', 'CARD_NUMBER', 'AADHAAR', 'OTP']);
-const TIER_2_TYPES = new Set(['NAME', 'AMOUNT', 'EMAIL', 'PHONE', 'IFSC']);
+// Exported (not just module-private) so callers outside this file's own
+// redaction-severity logic can reuse the SAME boundary for their own
+// decisions, rather than re-declaring an equivalent list that could drift
+// out of sync — see orchestrator.js's mid-task-resume pending-value
+// persistence for the first such external use.
+export const TIER_1_TYPES = new Set(['PASSWORD', 'CARD_NUMBER', 'AADHAAR', 'OTP']);
+export const TIER_2_TYPES = new Set(['NAME', 'AMOUNT', 'EMAIL', 'PHONE', 'IFSC']);
 
 /**
  * Returns numeric tier rank for a given sensitivity type.

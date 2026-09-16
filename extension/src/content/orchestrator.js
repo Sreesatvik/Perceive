@@ -24,6 +24,7 @@ import {
   getConfirmedSensitiveLabels,
   recordConfirmedSensitiveLabel,
 } from '../../dev2/origin-sensitivity-profile.js';
+import { TIER_1_TYPES, TIER_2_TYPES } from '../../dev2/sensitivity-tiers.js';
 import { summarizeVisionStatus, countFindings, summarizeRawPiiStatus } from '../panel/dashboardUtils.js';
 
 // Phase D.3: last-known vision engine status, carried forward across steps
@@ -225,6 +226,60 @@ function tokenizeCredentialsInInstruction(taskInstruction, vault) {
   return sanitizedInstruction;
 }
 
+const VAULT_TOKEN_PATTERN = /\[([A-Z_]+)_[a-z0-9]+\]/g;
+
+/**
+ * Mid-task navigation resume — the Tier-2-only pending-value carve-out.
+ *
+ * A vault-issued token string (e.g. "[PHONE_dzzd9bilk9]") embedded in the
+ * persisted, already-tokenized instruction cannot be resolved back to its
+ * real value by a resumed page's brand-new, empty vault — resolveToken()
+ * would return null, and any pending 'type' action against it would fail
+ * with unresolvable_token. Scans the (already-tokenized) instruction being
+ * persisted for token-shaped substrings and, for each one, resolves it
+ * against the CURRENT (pre-navigation) vault — the only place that
+ * mapping still exists — so the resumed page can restore just that pair.
+ *
+ * TIER 1 (password/card/aadhaar/otp) values must NEVER be persisted here,
+ * even if this function is later modified — check TIER_1_TYPES before
+ * adding any new value type. This is enforced as an ALLOWLIST
+ * (TIER_2_TYPES.has(type)), not a blocklist: a token whose type is neither
+ * tiered set (a future type nobody has classified yet) is excluded by
+ * default, not included by default — fail closed, not fail open.
+ *
+ * "Unconsumed remainder" is necessarily best-effort: the persisted
+ * instruction string is the same static text on every step (see
+ * buildSanitizedPayload's skipTokenization path), so there is no
+ * step-by-step "already typed this one" tracking to consult — a token
+ * that appears anywhere in the instruction is treated as still relevant,
+ * which may occasionally include one whose step already ran. Harmless
+ * (an unused restored token is simply never looked up again), and strictly
+ * narrower than persisting the vault's entire contents regardless of
+ * whether the instruction still references them at all.
+ *
+ * @param {string} tokenizedInstruction
+ * @param {{ resolveToken: (token: string) => string | null }} vault
+ * @returns {Array<{ token: string, value: string, type: string }>}
+ */
+function extractPendingTierTwoValues(tokenizedInstruction, vault) {
+  if (typeof tokenizedInstruction !== 'string') return [];
+
+  const pending = [];
+  const seen = new Set();
+  for (const match of tokenizedInstruction.matchAll(VAULT_TOKEN_PATTERN)) {
+    const [token, type] = match;
+    if (seen.has(token)) continue;
+    seen.add(token);
+
+    if (TIER_1_TYPES.has(type)) continue; // never — explicit, not just implied by the allowlist below
+    if (!TIER_2_TYPES.has(type)) continue; // allowlist: unknown/unclassified types are excluded, not included
+
+    const value = vault.resolveToken(token);
+    if (value) pending.push({ token, value, type });
+  }
+  return pending;
+}
+
 function mark(name) {
   if (typeof performance !== 'undefined' && performance.mark) performance.mark(name);
 }
@@ -234,7 +289,7 @@ function measure(name, start, end) {
   }
 }
 
-async function buildSanitizedPayload(snapshot, sessionId, taskInstruction, stepNumber, lastActionError = null) {
+async function buildSanitizedPayload(snapshot, sessionId, taskInstruction, stepNumber, lastActionError = null, skipTokenization = false) {
   // ASSUMPTION: snapshot has shape { elements: HTMLElement[], canvas: HTMLCanvasElement }
   // TODO: confirm this matches Dev 1's real capture module output once available
   const vault = getVaultForSession(sessionId);
@@ -245,7 +300,24 @@ async function buildSanitizedPayload(snapshot, sessionId, taskInstruction, stepN
   // it anywhere, so raw values never reach the LLM. The LLM will see the
   // token names ([NAME_1], [PASSWORD_1], etc.) and must reference those
   // tokens in its "type" actions instead of raw values.
-  const sanitizedInstruction = tokenizeCredentialsInInstruction(taskInstruction, vault);
+  //
+  // skipTokenization: set only on a resumed task (see runTaskLoop's resume
+  // branch) — there, `taskInstruction` is ALREADY the tokenized string
+  // (persisted post-tokenization, pre-navigation, by transport.js's
+  // resumeStateByTab), never a raw one. Running
+  // tokenizeCredentialsInInstruction() on already-tokenized text is not
+  // just redundant: its fail-closed missing-credential check
+  // (checkForUnanticipatedOtpField / UnresolvedSensitiveReferenceError)
+  // could misfire, seeing wording that implies a login but no fresh raw
+  // value to resolve (because there never was one on this call — it was
+  // resolved before navigation, against a vault that no longer exists) and
+  // incorrectly treat an already-satisfied task as blocked.
+  //
+  // NOTE: this means the resumed path bypasses that gate entirely for the
+  // rest of the task — safe only because no post-navigation step in the
+  // flow this fixes needs a NEW credential/OTP; revisit if a future
+  // resumable flow does.
+  const sanitizedInstruction = skipTokenization ? taskInstruction : tokenizeCredentialsInInstruction(taskInstruction, vault);
 
   // Phase 2.3: one capture feeds both channels — face detection and OCR run
   // concurrently via Promise.all since they're independent of each other and
@@ -724,9 +796,16 @@ function extractPageStatusText() {
   return combined;
 }
 
-export async function runTaskLoop(taskInstruction, captureOverride = null) {
-    const sessionId = crypto.randomUUID();
-    let stepNumber = 0;
+// resumeState (mid-task navigation resume, see transport.js's
+// resumeStateByTab): when present, this run continues an existing server
+// session instead of starting a fresh one. `taskInstruction` in that case
+// is the ALREADY-TOKENIZED string persisted right after the click that
+// navigated — never raw. Passed as a plain optional param (not detected
+// implicitly) so a resumed run is always an explicit, deliberate call,
+// never something runTaskLoop guesses at from its own arguments.
+export async function runTaskLoop(taskInstruction, captureOverride = null, resumeState = null) {
+    const sessionId = resumeState ? resumeState.sessionId : crypto.randomUUID();
+    let stepNumber = resumeState ? resumeState.stepNumber : 0;
     // Tracks what the SERVER's session history actually expects next
     // (Session.add_step() requires strict last_step+1 sequencing). This is
     // deliberately separate from `stepNumber` (which bounds MAX_STEPS and
@@ -736,7 +815,19 @@ export async function runTaskLoop(taskInstruction, captureOverride = null) {
     // step_number — the server already advanced past it. Only advanced
     // once, right after a successful /analyze call, regardless of whether
     // the action's execution afterward succeeds or fails.
-    let backendStepNumber = 0;
+    //
+    // On resume, seeded from the persisted value rather than 0 — the
+    // server's Session.add_step() enforces strict last_step+1 sequencing
+    // and has no idea a navigation ever happened; restarting at 0 here
+    // would make the resumed run's first request look like a duplicate/
+    // out-of-order step and get rejected outright.
+    let backendStepNumber = resumeState ? resumeState.backendStepNumber : 0;
+    // Applies to EVERY step of this run, not just the first post-resume
+    // one — `taskInstruction` stays the tokenized string for this run's
+    // whole lifetime once resumed, so re-running
+    // tokenizeCredentialsInInstruction() would hit the same misfire risk
+    // on step 2, 3, ... too, not just step 1.
+    const isResumedRun = resumeState !== null;
     // Set whenever a step's execution fails (or an exception occurs, or a
     // task_complete's postcondition check fails) so the NEXT /analyze call
     // can tell the LLM its previous action didn't work, instead of it
@@ -752,6 +843,20 @@ export async function runTaskLoop(taskInstruction, captureOverride = null) {
     // Obtain vault ONCE at task start
     const vault = getVaultForSession(sessionId);
     const resolveToken = vault.resolveToken.bind(vault);
+
+    // Mid-task navigation resume: this is a BRAND-NEW, empty vault (same
+    // sessionId, but the pre-navigation vault's Map was wiped along with
+    // everything else in the old content script). Restore ONLY the
+    // Tier-2 (never Tier 1) pending values the pre-navigation script chose
+    // to carry forward — see extractPendingTierTwoValues()'s own header
+    // comment. restoreToken() (not getOrCreateToken()) is required here:
+    // the token STRING must match exactly what's already embedded in
+    // resumeState.taskInstruction, not a freshly minted one.
+    if (resumeState && Array.isArray(resumeState.pendingTierTwoValues)) {
+        for (const { token, value } of resumeState.pendingTierTwoValues) {
+            vault.restoreToken(token, value);
+        }
+    }
 
     // Phase 5.1: start observing DOM mutations for this task, so a stale
     // element lookup during action execution has a real re-indexing path
@@ -787,7 +892,7 @@ export async function runTaskLoop(taskInstruction, captureOverride = null) {
                     // step number (not the logical/retry-attempt stepNumber)
                     // and includes feedback about the previous attempt's
                     // execution failure, if any.
-                    const { payload, originalImageBase64, visionStatus } = await buildSanitizedPayload(snapshot, sessionId, taskInstruction, requestStepNumber, lastActionError);
+                    const { payload, originalImageBase64, visionStatus } = await buildSanitizedPayload(snapshot, sessionId, taskInstruction, requestStepNumber, lastActionError, isResumedRun);
 
                     // 2.5. Client-side missing-credential check, using the raw
                     // taskInstruction (not the sanitized/tokenized one) so a
@@ -951,6 +1056,39 @@ export async function runTaskLoop(taskInstruction, captureOverride = null) {
                     if (result.success) {
                         stepSuccess = true;
                         lastActionError = null;
+
+                        // Mid-task navigation resume: a click can navigate the
+                        // page, which destroys this content script's whole JS
+                        // realm with no chance for cleanup code to run
+                        // afterward — so this MUST happen proactively, right
+                        // here, not reactively "on detecting navigation
+                        // happened" (there is no such hook). Only for 'click'
+                        // — the only action type that can navigate; harmless
+                        // but pointless to send for 'type'/'scroll'/'wait'.
+                        // Sends payload.task_instruction (the ALREADY-
+                        // TOKENIZED string actually sent to the backend this
+                        // step), never the raw taskInstruction closure
+                        // variable — see transport.js's resumeStateByTab for
+                        // why. Fire-and-forget: never awaited, never allowed
+                        // to affect step timing or control flow, same as the
+                        // REPORT_PIPELINE_EVENT send just below.
+                        if (actionResponse.action.type === 'click' && typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+                            chrome.runtime.sendMessage({
+                                type: 'STASH_RESUME_STATE',
+                                sessionId,
+                                taskInstruction: payload.task_instruction,
+                                backendStepNumber,
+                                stepNumber,
+                                // TIER 1 (password/card/aadhaar/otp) values must
+                                // NEVER be persisted here, even if this function
+                                // is later modified — check TIER_1_TYPES before
+                                // adding any new value type. See
+                                // extractPendingTierTwoValues()'s own header
+                                // comment for the full allowlist reasoning.
+                                pendingTierTwoValues: extractPendingTierTwoValues(payload.task_instruction, vault),
+                            }, () => { void chrome.runtime.lastError; });
+                        }
+
                         // Phase D.2: the only point in the whole pipeline where
                         // the action has genuinely been executed against the
                         // real DOM (actionExecutor.js just returned success) —
@@ -1103,3 +1241,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true; // keep the message channel open for the async sendResponse above
   }
 });
+
+// Mid-task navigation resume — startup check. Every fresh content-script
+// injection (manifest.json's content_scripts run at document_idle on
+// <all_urls>, so this runs on every navigation, not just extension
+// install/reload) asks the background service worker whether a task was
+// mid-flight on this tab when the page it was running on navigated away.
+// See transport.js's resumeStateByTab for the storage side (in-memory,
+// one-shot-consume, TTL-bounded) and runTaskLoop's `resumeState` param for
+// how a found record is used. Explicit request-then-check, not an implicit
+// side effect of module load doing anything else — if nothing comes back,
+// this is a total no-op, same as any ordinary fresh page load today.
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+  chrome.runtime.sendMessage({ type: 'GET_RESUME_STATE' }, (response) => {
+    if (chrome.runtime.lastError) return; // no background listener — nothing to resume
+    const resumeState = response && response.resumeState;
+    if (!resumeState) return;
+
+    console.log(`[Orchestrator] Resuming task after navigation (session ${resumeState.sessionId}, step ${resumeState.stepNumber})`);
+    const capture = USE_MOCK_CAPTURE ? () => mockDev1.captureCurrentState() : captureRealTabState;
+    runTaskLoop(resumeState.taskInstruction, capture, resumeState).then((result) => {
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+        try {
+          chrome.runtime.sendMessage({ type: 'TASK_RESULT', result }, () => {
+            void chrome.runtime.lastError;
+          });
+        } catch (_e) {
+          // Non-fatal: no listener currently attached.
+        }
+      }
+    }).catch((err) => {
+      console.error('[Orchestrator] Resumed runTaskLoop rejected:', err);
+    });
+  });
+}

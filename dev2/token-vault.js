@@ -101,6 +101,27 @@ export function createTokenVault() {
     },
 
     /**
+     * Directly re-registers a KNOWN (token, rawValue) pair, without minting
+     * a new token — unlike getOrCreateToken(), which always generates a
+     * fresh random suffix. Exists for exactly one caller: mid-task
+     * navigation resume (see orchestrator.js), where a token STRING was
+     * already embedded verbatim in the persisted, already-tokenized task
+     * instruction before this fresh vault existed — getOrCreateToken()
+     * would mint a DIFFERENT token for the same raw value, which would not
+     * match the literal token text already sitting in that persisted
+     * instruction, and resolveToken() would fail to find it.
+     * @param {string} token - an existing token string, e.g. "[PHONE_abc123]"
+     * @param {string} rawValue
+     */
+    restoreToken(token, rawValue) {
+      if (typeof token !== 'string' || !token || typeof rawValue !== 'string' || !rawValue) {
+        return;
+      }
+      forwardMap.set(rawValue, token);
+      reverseMap.set(token, rawValue);
+    },
+
+    /**
      * Checks if token exists in the vault.
      * @param {string} token
      * @returns {boolean}

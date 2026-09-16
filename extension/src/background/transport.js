@@ -12,6 +12,46 @@ const BACKEND_URL = 'http://localhost:8000';
 const ANALYZE_ENDPOINT = '/analyze';
 const TIMEOUT_MS = 30000;
 
+// --- Mid-task navigation resume ---
+//
+// The content script running orchestrator.js's task loop is destroyed
+// outright when a click action navigates the page (a real native
+// targetElement.click() — no cleanup hook is guaranteed to run before the
+// JS realm is torn down). The freshly-injected content script on the new
+// page has no memory of the task that was running. This in-memory Map,
+// owned by the background service worker (which persists across a tab's
+// navigation, unlike the content script), is how the new page's
+// orchestrator.js learns "a task was mid-flight on this tab, resume it."
+//
+// Deliberately NOT chrome.storage: an in-memory Map here is simpler,
+// requires no separate TTL-driven cleanup for "browser closed and reopened
+// days later" (a killed/restarted service worker's Map is just gone, no
+// stale entry to expire), and never puts task state where a storage
+// inspector could see it at rest.
+//
+// Deliberately stores the ALREADY-TOKENIZED task instruction, never the
+// raw one — orchestrator.js sends this right after a successful click,
+// using payload.task_instruction (the string actually sent to the
+// backend, post-tokenizeCredentialsInInstruction), not the raw
+// taskInstruction closure variable. A raw credential must never sit here,
+// even in memory, even briefly — same principle the token vault and
+// Part 2's local-only value relay already follow. See orchestrator.js's
+// resume branch for why this means the resumed run skips
+// tokenizeCredentialsInInstruction()'s OTP/missing-credential gate.
+//
+// pendingTierTwoValues is the ONE deliberate, narrow exception to "never a
+// raw value here": a Tier-2 value (phone/name/email/amount/ifsc — see
+// dev2/sensitivity-tiers.js's TIER_2_TYPES) that's still referenced by the
+// persisted instruction and whose token could otherwise never be resolved
+// again by the resumed page's brand-new vault. TIER 1 (password/card/
+// aadhaar/otp) values are NEVER included, by construction, in what
+// orchestrator.js's extractPendingTierTwoValues() sends here — see that
+// function's own header comment for the full reasoning; this file does
+// not re-derive or re-check tiering itself, it only stores what it's
+// given.
+const resumeStateByTab = new Map(); // tabId -> { sessionId, taskInstruction, backendStepNumber, stepNumber, pendingTierTwoValues, storedAt }
+const RESUME_STATE_TTL_MS = 30 * 60 * 1000; // matches dev2/session-vault-manager.js's DEFAULT_SESSION_TTL_MS
+
 async function getBackendApiKey() {
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
         return null; // test harness / non-extension context
@@ -413,6 +453,59 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
           return true; // Keep message channel open for async response
       }
 
+      if (message.type === 'STASH_RESUME_STATE') {
+          const tabId = sender && sender.tab ? sender.tab.id : undefined;
+          if (tabId === undefined) {
+              // No real tab (e.g. the plain-webpage test harness has no
+              // chrome.tabs at all) — nothing meaningful to key this by.
+              sendResponse({ success: false, error: 'no_tab_id' });
+              return false;
+          }
+          resumeStateByTab.set(tabId, {
+              sessionId: message.sessionId,
+              taskInstruction: message.taskInstruction,
+              backendStepNumber: message.backendStepNumber,
+              stepNumber: message.stepNumber,
+              // Tier-2-only pending vault values (see orchestrator.js's
+              // extractPendingTierTwoValues) — same Map, same one-shot/TTL
+              // rules as every other field here; no new storage location.
+              pendingTierTwoValues: Array.isArray(message.pendingTierTwoValues) ? message.pendingTierTwoValues : [],
+              storedAt: Date.now(),
+          });
+          sendResponse({ success: true });
+          return false;
+      }
+
+      if (message.type === 'GET_RESUME_STATE') {
+          const tabId = sender && sender.tab ? sender.tab.id : undefined;
+          if (tabId === undefined) {
+              sendResponse({ success: true, resumeState: null });
+              return false;
+          }
+
+          // One-shot: delete on read, unconditionally, regardless of
+          // whether the caller goes on to use it successfully. A second
+          // GET_RESUME_STATE for the same tab (e.g. an unrelated later
+          // navigation) must never resurface the same record — a stale
+          // resume silently reappearing is a worse failure mode than a
+          // resume occasionally not firing when it theoretically could.
+          const record = resumeStateByTab.get(tabId);
+          resumeStateByTab.delete(tabId);
+
+          if (!record) {
+              sendResponse({ success: true, resumeState: null });
+              return false;
+          }
+
+          if (Date.now() - record.storedAt > RESUME_STATE_TTL_MS) {
+              sendResponse({ success: true, resumeState: null });
+              return false;
+          }
+
+          sendResponse({ success: true, resumeState: record });
+          return false;
+      }
+
       if (message.type === 'END_SESSION') {
           sessionContext.delete(message.sessionId);
           endSessionOnBackend(message.sessionId, message.reason)
@@ -444,5 +537,7 @@ if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onRemoved) {
         });
       }
     }
+    // A closed tab can never come back to consume its own resume state.
+    resumeStateByTab.delete(closedTabId);
   });
 }
