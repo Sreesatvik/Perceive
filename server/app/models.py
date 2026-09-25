@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, model_validator, field_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, field_validator
 from typing import List, Optional, Literal, Dict
 
 # -------------------------------------------------------------------
@@ -71,6 +71,34 @@ class FieldMappingRequest(BaseModel):
     slot_ids: List[str] = Field(min_length=1, max_length=10)
     candidate_field_purposes: List[str] = Field(min_length=1, max_length=10)
 
+class ProposedAction(BaseModel):
+    """A macro step proposed by the client for server validation (macro replay).
+
+    Treated exactly like an LLM-proposed action: untrusted, and run through the
+    same validation/policy pipeline. Deliberately narrower than ActionInstruction:
+    it can never declare completion/failure, never carries a risk claim or
+    reasoning, and unknown fields are rejected.
+    """
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["click", "type", "select_custom", "scroll", "wait"]
+    target_element_id: Optional[str] = Field(default=None, max_length=200)
+    value: Optional[str] = Field(default=None, max_length=500)
+
+
+class ReplayMeta(BaseModel):
+    """Identifies which macro step a proposed_action is (audit only; never trusted for authorization)."""
+    model_config = ConfigDict(extra="forbid")
+    macro_id: str = Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    step_index: int = Field(ge=0, le=19)
+    total_steps: int = Field(ge=1, le=20)
+
+    @model_validator(mode="after")
+    def check_index_in_range(self):
+        if self.step_index >= self.total_steps:
+            raise ValueError("step_index must be < total_steps")
+        return self
+
+
 class ClientPayload(BaseModel):
     session_id: str
     task_instruction: str = Field(min_length=1, max_length=2000)
@@ -96,6 +124,25 @@ class ClientPayload(BaseModel):
     # /analyze contract rather than adding a parallel endpoint, so it
     # inherits the same auth/rate-limit dependencies unchanged.
     field_mapping_request: Optional[FieldMappingRequest] = None
+    # Macro replay: instead of asking the LLM, the client proposes the next
+    # recorded step. The server validates it through the SAME pipeline as an
+    # LLM action (see app.main._validate_and_finalize). Both fields or neither.
+    proposed_action: Optional[ProposedAction] = None
+    replay: Optional[ReplayMeta] = None
+
+    @model_validator(mode="after")
+    def check_replay_fields(self):
+        if (self.proposed_action is None) != (self.replay is None):
+            raise ValueError("proposed_action and replay must be provided together")
+        if self.proposed_action is not None:
+            if self.field_mapping_request is not None:
+                raise ValueError("proposed_action cannot be combined with field_mapping_request")
+            pa = self.proposed_action
+            if pa.type in ("click", "type", "select_custom", "scroll") and not pa.target_element_id:
+                raise ValueError(f"target_element_id is required for a proposed '{pa.type}'")
+            if pa.type in ("type", "select_custom") and pa.value is None:
+                raise ValueError(f"value is required for a proposed '{pa.type}'")
+        return self
 
 # -------------------------------------------------------------------
 # Server -> Client Action Response Models

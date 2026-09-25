@@ -4,7 +4,7 @@
 export const STATE_KEY = 'perceivePanelState';
 export const MIN_WIDTH = 260;
 export const MIN_HEIGHT = 200;
-export const DEFAULT_STATE = { x: null, y: null, width: 340, height: 380, open: false, minimized: false, overlay: false };
+export const DEFAULT_STATE = { x: null, y: null, width: 340, height: 380, open: false, minimized: false, overlay: false, macros: false };
 
 const num = (v, fallback) => (Number.isFinite(v) ? v : fallback);
 
@@ -15,7 +15,7 @@ export function clampState(s, vw, vh) {
   const height = Math.min(Math.max(num(s.height, DEFAULT_STATE.height), MIN_HEIGHT), Math.max(MIN_HEIGHT, vh - 16));
   const x = Math.min(Math.max(num(s.x, vw - width - 16), 0), Math.max(0, vw - width));
   const y = Math.min(Math.max(num(s.y, 16), 0), Math.max(0, vh - 40)); // header row always on screen
-  return { x, y, width, height, open: !!s.open, minimized: !!s.minimized, overlay: !!s.overlay };
+  return { x, y, width, height, open: !!s.open, minimized: !!s.minimized, overlay: !!s.overlay, macros: !!s.macros };
 }
 
 export async function loadState(store) {

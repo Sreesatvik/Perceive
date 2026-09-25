@@ -27,6 +27,12 @@ const CSS = `
 .secret.show { display: flex; }
 .secret .row { display: flex; gap: 6px; }
 .secret .row button { flex: 1; }
+.choice { display: none; flex-direction: column; gap: 6px; padding: 8px; background: #172433; border: 1px solid #2f5d8a; border-radius: 4px; }
+.choice.show { display: flex; }
+.choice .row { display: flex; gap: 6px; }
+.choice .row button { flex: 1; }
+.macro-info { display: none; font-size: 11px; color: #9ab; align-items: center; justify-content: space-between; gap: 6px; }
+.macro-info.show { display: flex; }
 .grip { display: none; }
 textarea, input { box-sizing: border-box; width: 100%; background: #262626; color: #eaeaea; border: 1px solid #3a3a3a;
   border-radius: 4px; padding: 8px; font: 12px inherit; }
@@ -63,6 +69,12 @@ const TEMPLATE = `
     <button class="act run-btn">Run Task</button>
     <div class="status" role="status">● Ready</div>
     <button class="sec overlay-btn" aria-pressed="false">Vision Overlay: OFF</button>
+    <button class="sec macros-btn" aria-pressed="false">Workflows: OFF</button>
+    <div class="macro-info"><span class="macro-count"></span><button class="sec macro-clear">Delete all</button></div>
+    <div class="choice" role="alertdialog">
+      <div class="wf-msg"></div>
+      <div class="row"><button class="act wf-run">Run workflow</button><button class="sec wf-ai">Plan with AI</button><button class="sec wf-cancel">Cancel</button></div>
+    </div>
     <button class="sec dash-btn">Open audit dashboard</button>
     <details class="settings">
       <summary>Backend settings</summary>
@@ -86,7 +98,7 @@ function formatReason(reason) {
  * Mounts the single panel for this content-script context. Returns the
  * existing instance if one was already mounted (no duplicates, ever).
  */
-export function mountPanel({ runTask, overlay = null, win = window, chromeApi = globalThis.chrome, store = sessionStore(chromeApi) } = {}) {
+export function mountPanel({ runTask, overlay = null, macros = null, win = window, chromeApi = globalThis.chrome, store = sessionStore(chromeApi) } = {}) {
   if (win.__perceivePanel) return win.__perceivePanel;
 
   const doc = win.document;
@@ -98,6 +110,7 @@ export function mountPanel({ runTask, overlay = null, win = window, chromeApi = 
 
   let state = clampState({}, win.innerWidth, win.innerHeight);
   let running = false;
+  let macroInfoShown = false;
   let touched = false; // user acted before persisted state finished loading
 
   const apply = () => {
@@ -112,6 +125,13 @@ export function mountPanel({ runTask, overlay = null, win = window, chromeApi = 
     $('.overlay-btn').textContent = `Vision Overlay: ${state.overlay ? 'ON' : 'OFF'}`;
     $('.overlay-btn').setAttribute('aria-pressed', String(state.overlay));
     if (overlay) overlay.setEnabled(state.overlay); // idempotent; no-op when unchanged
+    $('.macros-btn').textContent = `Workflows: ${state.macros ? 'ON' : 'OFF'}`;
+    $('.macros-btn').setAttribute('aria-pressed', String(state.macros));
+    // Refresh the saved-workflow count only when the block BECOMES visible (not on every drag/resize tick).
+    const showMacroInfo = !!(macros && state.macros && state.open);
+    $('.macro-info').classList.toggle('show', showMacroInfo);
+    if (showMacroInfo && !macroInfoShown) refreshMacroInfo();
+    macroInfoShown = showMacroInfo;
   };
   const persist = () => saveState(store, state);
   const update = (patch, save = true) => {
@@ -168,7 +188,18 @@ export function mountPanel({ runTask, overlay = null, win = window, chromeApi = 
   const showResult = (result) => {
     setRunning(false);
     if (!result) return setStatus('⚠ Task ended with no result', 'err');
-    if (result.success) return setStatus(`✓ Task complete${result.steps ? ` (${result.steps} steps)` : ''}`);
+    if (result.success) {
+      const extra = [];
+      const o = result.macro && result.macro.outcome;
+      if (o === 'saved') extra.push('workflow saved');
+      else if (o === 'declined') extra.push('workflow not saved');
+      else if (o === 'save_failed') extra.push(`workflow could not be saved (${result.macro.reason === 'storage_quota' ? 'storage full' : 'storage error'})`);
+      else if (o === 'replayed') extra.push('replayed a saved workflow');
+      else if (o === 'fell_back') extra.push('workflow stopped; AI finished the task');
+      if (result.metrics) extra.push(`LLM calls: ${result.metrics.llm_calls} · ${(result.metrics.total_ms / 1000).toFixed(1)}s`);
+      if (o === 'saved') refreshMacroInfo();
+      return setStatus(`✓ Task complete${result.steps ? ` (${result.steps} steps)` : ''}${extra.length ? ` · ${extra.join(' · ')}` : ''}`);
+    }
     setStatus(result.reason === 'UNRESOLVED_SENSITIVE_REFERENCE'
       ? `⚠ ${result.message}`
       : `⚠ Task failed: ${formatReason(result.reason)}`, 'err');
@@ -189,9 +220,51 @@ export function mountPanel({ runTask, overlay = null, win = window, chromeApi = 
     const instruction = task.value.trim();
     if (!instruction) { setStatus('Enter a task first', 'err'); return null; }
     task.value = ''; // never leave a typed credential on screen (see header note)
-    return trackTask(runTask(instruction));
+    if (macros && state.macros) return trackTask(runWithWorkflows(instruction));
+    return trackTask(runTask(instruction, {}));
   };
   $('.run-btn').addEventListener('click', submit);
+
+  // Workflows (opt-in). Looks for a saved workflow for THIS task on THIS site; if one
+  // exists the user explicitly chooses between replaying it and normal AI planning.
+  // Replay is never automatic.
+  let pendingChoice = null;
+  const closeChoice = (v) => { $('.choice').classList.remove('show'); if (pendingChoice) { pendingChoice(v); pendingChoice = null; } };
+  $('.wf-run').addEventListener('click', () => closeChoice('workflow'));
+  $('.wf-ai').addEventListener('click', () => closeChoice('ai'));
+  $('.wf-cancel').addEventListener('click', () => closeChoice('cancel'));
+  const offerWorkflow = (found) => {
+    if (pendingChoice) pendingChoice('cancel');
+    update({ open: true, minimized: false });
+    $('.wf-msg').textContent = `Saved workflow available for this task (${found.steps} step${found.steps === 1 ? '' : 's'}). Every risky step will still ask for your confirmation.`;
+    $('.choice').classList.add('show');
+    setStatus('⏸ Waiting for you', 'run');
+    return new Promise((resolve) => { pendingChoice = resolve; });
+  };
+  const runWithWorkflows = async (instruction) => {
+    const options = { macros: true };
+    let found = null;
+    try { found = await macros.lookup(instruction); } catch (_e) { found = null; }
+    if (found && found.found) {
+      const choice = await offerWorkflow(found);
+      if (choice === 'cancel') return { success: false, reason: 'Cancelled' };
+      options.useMacro = choice === 'workflow';
+      setStatus('● Running...', 'run');
+    }
+    return runTask(instruction, options);
+  };
+  async function refreshMacroInfo() {
+    try {
+      const list = macros ? await macros.list() : [];
+      const n = Array.isArray(list) ? list.length : 0;
+      $('.macro-count').textContent = `Saved workflows on this site: ${n}`;
+      $('.macro-clear').style.display = n ? '' : 'none';
+    } catch (_e) { $('.macro-count').textContent = 'Saved workflows: unavailable'; }
+  }
+  $('.macro-clear').addEventListener('click', async () => {
+    try { await macros.clear(); } catch (_e) { /* ignore */ }
+    refreshMacroInfo();
+  });
 
   // Asks the user to re-enter a Tier-1 value (e.g. a password) the page
   // reload wiped from the in-memory vault. Resolves with the value, or null
@@ -219,6 +292,7 @@ export function mountPanel({ runTask, overlay = null, win = window, chromeApi = 
   $('.min-btn').addEventListener('click', () => update({ minimized: !state.minimized }));
   $('.close-btn').addEventListener('click', () => update({ open: false }));
   $('.overlay-btn').addEventListener('click', () => update({ overlay: !state.overlay }));
+  $('.macros-btn').addEventListener('click', () => update({ macros: !state.macros }));
   $('.dash-btn').addEventListener('click', () => {
     try { chromeApi.runtime.sendMessage({ type: 'OPEN_DASHBOARD' }, () => { void chromeApi.runtime.lastError; }); } catch (_e) { /* ignore */ }
   });
@@ -259,7 +333,7 @@ export function mountPanel({ runTask, overlay = null, win = window, chromeApi = 
     if (win.requestAnimationFrame) win.requestAnimationFrame(() => win.requestAnimationFrame(() => { clearTimeout(t); resolve(); }));
   });
   const api = {
-    host, toggle, trackTask, submit, setStatus, showResult, requestSecret,
+    host, toggle, trackTask, submit, setStatus, showResult, requestSecret, offerWorkflow,
     getState: () => ({ ...state }),
     ready: null,
     async suspendForCapture() {

@@ -1,11 +1,14 @@
 import { executeAction } from './actionExecutor.js';
 import { requiresConfirmation, requestConfirmation } from './confirmationUI.js';
-import { startMutationTracking, stopMutationTracking } from './domIndex.js';
+import { startMutationTracking, stopMutationTracking, findAgentElementResilient } from './domIndex.js';
 import { checkInstructionCoverageAgainstDom } from './taskCompletionCoverage.js';
 import { RETRY_CONFIG, SEND_PAYLOAD_TIMEOUT_MS } from '../shared/constants.js';
 import { mountPanel } from './panel/panel.js';
 import { createOverlay } from './overlay/overlay.js';
 import { extractPageStatusText } from './pageStatus.js';
+import { createMacroSession } from '../macro/session.js';
+import { canonicalizeTask, taskFingerprint } from '../macro/fingerprint.js';
+import { createTokenVault } from '../../dev2/token-vault.js';
 
 import { getVaultForSession, endSession } from '../../dev2/session-vault-manager.js';
 import { processPageForRedaction } from '../../dev2/redaction-engine.js';
@@ -785,6 +788,73 @@ function verifyTaskCompletion(taskInstruction, domSummary) {
 // banner should never legitimately contain PII, but if this ever matched
 // something that does, it is dropped entirely rather than sent, per this
 // project's fail-closed principle.
+// ---- Task macros (see src/macro/) -----------------------------------------
+// A macro is only a planning shortcut. Everything macro-specific lives in
+// macro/session.js; the hooks in runTaskLoop below are thin calls into it, and
+// every one of them degrades to plain LLM planning on any problem.
+
+/** Background request that never throws (a dead/slow worker just means "no macros"). */
+async function macroSend(message) {
+  try { return await sendMessageAsync(message); } catch (_e) { return null; }
+}
+
+/**
+ * Panel-facing helpers. `lookup` answers "is there a saved workflow for THIS
+ * task on THIS site?" using a throwaway vault, so no session secrets are
+ * created or kept; the task text itself is only ever hashed.
+ */
+const macroService = {
+  async lookup(instruction) {
+    let vault = null;
+    try {
+      vault = createTokenVault();
+      const tokenized = tokenizeCredentialsInInstruction(instruction, vault);
+      const task = canonicalizeTask(tokenized);
+      const k = await macroSend({ type: 'MACRO_GET_KEY' });
+      if (!task || !k || !k.ok) return { found: false };
+      const fp = await taskFingerprint(k.key, window.location.origin, task.canonicalLower);
+      const r = await macroSend({ type: 'MACRO_LOOKUP', task_fp: fp });
+      const m = r && r.ok ? r.macro : null;
+      return m ? { found: true, steps: m.steps.length, replays: m.stats.replays } : { found: false };
+    } catch (_e) {
+      return { found: false };                       // e.g. a login task with no credentials yet: nothing to look up
+    } finally {
+      if (vault) { vault.clear(); vault.destroy(); }
+    }
+  },
+  async list() { const r = await macroSend({ type: 'MACRO_LIST' }); return r && r.ok ? r.macros : []; },
+  async clear() { const r = await macroSend({ type: 'MACRO_CLEAR' }); return !!(r && r.ok); },
+};
+
+async function createMacroSessionForRun({ options, resumeState, taskInstruction, vault, sessionId, getStep }) {
+  try {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) return null;
+    const resumeMacro = resumeState && resumeState.macro ? resumeState.macro : null;
+    if (!(options && options.macros) && !resumeMacro) return null;
+    // A resumed run's instruction is ALREADY tokenized; a fresh one is tokenized here (idempotent per value).
+    const tokenized = resumeState ? taskInstruction : tokenizeCredentialsInInstruction(taskInstruction, vault);
+    const session = createMacroSession({
+      send: macroSend,
+      report: (eventType, details) => {
+        chrome.runtime.sendMessage({ type: 'REPORT_PIPELINE_EVENT', sessionId, stepNumber: getStep(), eventType, details }, () => { void chrome.runtime.lastError; });
+      },
+      win: window,
+      doc: document,
+      // Saving is ALWAYS an explicit native prompt - never auto-approved, not even on test fixtures.
+      confirmSave: async (text) => window.confirm(text),
+    });
+    const mode = await session.init({ mode: options && options.useMacro ? 'replay' : 'record', tokenizedInstruction: tokenized, resume: resumeMacro });
+    return mode === 'off' ? null : session;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// Date.now(), deliberately: millisecond metrics don't need sub-ms precision, and it works in every harness
+// (tests/test-retry-backoff.js aliases the global `performance` to jsdom's, whose now() then recurses).
+const nowMs = () => Date.now();
+const round1 = (v) => Math.round(v * 10) / 10;
+
 // resumeState (mid-task navigation resume, see transport.js's
 // resumeStateByTab): when present, this run continues an existing server
 // session instead of starting a fresh one. `taskInstruction` in that case
@@ -792,7 +862,31 @@ function verifyTaskCompletion(taskInstruction, domSummary) {
 // navigated — never raw. Passed as a plain optional param (not detected
 // implicitly) so a resumed run is always an explicit, deliberate call,
 // never something runTaskLoop guesses at from its own arguments.
-export async function runTaskLoop(taskInstruction, captureOverride = null, resumeState = null) {
+export async function runTaskLoop(taskInstruction, captureOverride = null, resumeState = null, options = {}) {
+    // Per-run context: timing/LLM-call counters (all runs) and the optional macro session.
+    const prior = resumeState && resumeState.metrics && typeof resumeState.metrics === 'object' ? resumeState.metrics : {};
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 1e9 ? v : 0);
+    const ctx = {
+        options: options || {}, macros: null, macroOutcome: null, t0: nowMs(),
+        metrics: {
+            llm_calls: num(prior.llm_calls), plan_ms: num(prior.plan_ms), replay_steps: num(prior.replay_steps), replay_validate_ms: num(prior.replay_validate_ms),
+            exec_ms: num(prior.exec_ms), final_ms: num(prior.final_ms), total_ms: num(prior.total_ms),
+        },
+    };
+    const result = await runTaskLoopCore(taskInstruction, captureOverride, resumeState, ctx);
+    if (result && typeof result === 'object') {
+        const m = ctx.metrics;
+        result.metrics = {
+            llm_calls: m.llm_calls, plan_ms: round1(m.plan_ms), replay_steps: m.replay_steps, replay_validate_ms: round1(m.replay_validate_ms),
+            exec_ms: round1(m.exec_ms), final_ms: round1(m.final_ms), total_ms: round1(m.total_ms + (nowMs() - ctx.t0)),
+            macro_lookup_ms: ctx.macros ? round1(ctx.macros.metrics.lookup_ms) : 0, macro_resolve_ms: ctx.macros ? round1(ctx.macros.metrics.resolve_ms) : 0,
+        };
+        if (ctx.macroOutcome) result.macro = ctx.macroOutcome;
+    }
+    return result;
+}
+
+async function runTaskLoopCore(taskInstruction, captureOverride, resumeState, ctx) {
     const sessionId = resumeState ? resumeState.sessionId : crypto.randomUUID();
     let stepNumber = resumeState ? resumeState.stepNumber : 0;
     // Tracks what the SERVER's session history actually expects next
@@ -851,6 +945,12 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
     // element lookup during action execution has a real re-indexing path
     // instead of failing outright on the first SPA re-render.
     startMutationTracking();
+
+    // Macros (opt-in): record this run as a candidate, or replay a saved workflow.
+    // After a navigation the session is restored from the stash and first settles
+    // whatever the previous page left pending.
+    ctx.macros = await createMacroSessionForRun({ options: ctx.options, resumeState, taskInstruction, vault, sessionId, getStep: () => stepNumber });
+    if (ctx.macros && isResumedRun) await ctx.macros.resumeStartup();
 
     try {
         while (stepNumber < RETRY_CONFIG.MAX_STEPS) {
@@ -930,7 +1030,17 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                         }
                     }
 
+                    // 2.9. Macro replay: attach the next recorded step as a PROPOSAL. The
+                    // server validates it through the same pipeline as an LLM action; on any
+                    // problem the replay aborts and this step is planned by the LLM instead.
+                    if (ctx.macros) {
+                        await ctx.macros.beforeSend({ elements: snapshot.elements, summaries: payload.dom_summary && payload.dom_summary.elements, payload, stepNumber });
+                        const note = ctx.macros.consumeAbortNote();
+                        if (note && !payload.last_action_error) payload.last_action_error = note;
+                    }
+
                     // 3. Send to backend via background worker to avoid CORS issues in content script context
+                    const tSend = nowMs();
                     let actionResponse = null;
 
                     // --- MOCK BACKEND RESPONSES FOR E2E ---
@@ -956,6 +1066,15 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                     // commit it here, not after execution.
                     backendStepNumber = requestStepNumber;
 
+                    const sendMs = nowMs() - tSend;
+                    if (payload.proposed_action) { ctx.metrics.replay_validate_ms += sendMs; ctx.metrics.replay_steps += 1; }
+                    else { ctx.metrics.llm_calls += 1; ctx.metrics.plan_ms += sendMs; }
+                    if (ctx.macros) {
+                        ctx.macros.noteAction(actionResponse.action);
+                        // The server must answer with EXACTLY what was proposed; anything else is never executed.
+                        if (!ctx.macros.responseMatches(actionResponse.action)) throw new Error('macro_server_mismatch');
+                    }
+
                     // Phase 4.1/4.2: broadcast this step's full audit data to
                     // the dashboard (if open) BEFORE the terminal/confirmation
                     // branches below, so task_complete/task_failed steps are
@@ -964,8 +1083,11 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
 
                     // 4. Check for terminal actions
                     if (actionResponse.action.type === 'task_complete') {
+                        const tVerify = nowMs();
                         const verification = verifyTaskCompletion(taskInstruction, payload.dom_summary);
+                        ctx.metrics.final_ms += nowMs() - tVerify;
                         if (!verification.verified) {
+                            if (ctx.macros) ctx.macros.taint('completion_rejected');
                             console.warn('[Orchestrator] task_complete rejected — postcondition check failed:', verification.reason);
                             lastActionError = `Previous task_complete was rejected: ${verification.reason}`;
                             retriesLeft--;
@@ -980,6 +1102,11 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                             continue;
                         }
                         await finalizeTask(sessionId, 'completed');
+                        // Only AFTER the existing completion validation passed: offer to save (record) or book the replay result.
+                        if (ctx.macros) {
+                            const total = ctx.metrics.total_ms + (nowMs() - ctx.t0);
+                            ctx.macroOutcome = await ctx.macros.onCompleted({ totals: { llm_calls: Math.min(ctx.metrics.llm_calls, 100), total_ms: Math.min(Math.round(total), 3600000), final_ms: Math.min(Math.round(ctx.metrics.final_ms), 600000), plan_ms: Math.min(Math.round(ctx.metrics.plan_ms), 600000) } });
+                        }
                         return { success: true, steps: stepNumber };
                     }
                     if (actionResponse.action.type === 'task_failed') {
@@ -1008,6 +1135,7 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                     if (requiresConfirmation(actionResponse.action)) {
                         const approved = await requestConfirmation(actionResponse.action);
                         if (!approved) {
+                            if (ctx.macros) ctx.macros.denied();
                             await finalizeTask(sessionId, 'denied_by_user');
                             return { success: false, reason: 'User denied risky action', steps: stepNumber };
                         }
@@ -1029,6 +1157,12 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                     }
 
                     // 6. Execute
+                    const execPerceived = payload.dom_summary?.elements?.find(el => el.element_id === actionResponse.action.target_element_id) || null;
+                    if (ctx.macros && !window.__forceExecuteFailure) {
+                        const tgt = execPerceived ? findAgentElementResilient(actionResponse.action.target_element_id, execPerceived).element : null;
+                        await ctx.macros.beforeExecute({ action: actionResponse.action, summary: execPerceived, el: tgt });
+                    }
+                    const tExec = nowMs();
                     let result;
                     if (window.__forceExecuteFailure) {
                         result = { success: false, error: 'forced_failure' };
@@ -1047,10 +1181,12 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                     // with the real execution outcome — this is the only point
                     // in the pipeline where "executed: yes/no" is actually known.
                     broadcastAuditExecutionResult(sessionId, stepNumber, result.success);
+                    { const dt = nowMs() - tExec; ctx.metrics.exec_ms += dt; if (ctx.macros) ctx.macros.addExecMs(dt); }
 
                     if (result.success) {
                         stepSuccess = true;
                         lastActionError = null;
+                        if (ctx.macros) ctx.macros.executed();
 
                         // Mid-task navigation resume: a click can navigate the
                         // page, which destroys this content script's whole JS
@@ -1081,6 +1217,10 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                                 // extractPendingTierTwoValues()'s own header
                                 // comment for the full allowlist reasoning.
                                 pendingTierTwoValues: extractPendingTierTwoValues(payload.task_instruction, vault),
+                                // Macro recording/replay state (indexes and hashes only) + run totals, so a
+                                // navigation neither loses the recording nor the measurements.
+                                macro: ctx.macros ? ctx.macros.toResume() : null,
+                                metrics: { ...ctx.metrics, total_ms: ctx.metrics.total_ms + (nowMs() - ctx.t0) },
                             }, () => { void chrome.runtime.lastError; });
                         }
 
@@ -1101,7 +1241,14 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                             }, () => { void chrome.runtime.lastError; });
                         }
                         await delay(RETRY_CONFIG.POST_ACTION_DELAY_MS);
+                        // Macro: record the settled "after" state, or verify the replayed step's postconditions.
+                        if (ctx.macros) {
+                            await ctx.macros.afterExecute({ resolveToken });
+                            const note = ctx.macros.consumeAbortNote();
+                            if (note) lastActionError = note;
+                        }
                     } else {
+                        if (ctx.macros) ctx.macros.executionFailed();
                         console.warn(`[Orchestrator] Step ${stepNumber} execution failed:`, result.error);
                         lastActionError = `Previous action (${actionResponse.action.type}${actionResponse.action.target_element_id ? ` on ${actionResponse.action.target_element_id}` : ''}) failed to execute: ${result.error}`;
                         retriesLeft--;
@@ -1112,6 +1259,10 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                         }
                     }
                 } catch (err) {
+                    if (ctx.macros) {
+                        const m = /Server returned (\d+)/.exec(String((err && err.message) || ''));
+                        ctx.macros.serverRejected(m ? Number(m[1]) : 0);   // 422 quarantines a replayed macro; anything else aborts/taints
+                    }
                     if (err instanceof UnresolvedSensitiveReferenceError) {
                         // Phase C.2(c): before giving up and prompting the
                         // user (d), try the narrow server-mediated fallback —
@@ -1192,9 +1343,9 @@ console.log(`[Orchestrator] Capture mode: ${USE_MOCK_CAPTURE ? 'MOCK' : 'REAL'}`
 // Shared entry for a task run, used by the popup's RUN_TASK message, the
 // floating panel, and post-navigation resume. Resolves with the run result
 // and best-effort notifies the popup (if still open) via TASK_RESULT.
-function startTask(taskInstruction, resumeState = null) {
+function startTask(taskInstruction, resumeState = null, options = {}) {
   const capture = USE_MOCK_CAPTURE ? () => mockDev1.captureCurrentState() : captureRealTabState;
-  return runTaskLoop(taskInstruction, capture, resumeState).then((result) => {
+  return runTaskLoop(taskInstruction, capture, resumeState, options).then((result) => {
     // Best-effort notification to the popup (if still open) so the user
     // learns why a task stopped rather than being left guessing.
     if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
@@ -1212,7 +1363,7 @@ function startTask(taskInstruction, resumeState = null) {
 // UI only — task execution stays in runTaskLoop via startTask.
 const overlay = (typeof document !== 'undefined' && !IS_TEST_MODE) ? createOverlay() : null;
 const panel = (typeof document !== 'undefined' && !IS_TEST_MODE)
-  ? mountPanel({ runTask: (instruction) => startTask(instruction), overlay })
+  ? mountPanel({ runTask: (instruction, options) => startTask(instruction, null, options), overlay, macros: macroService })
   : null;
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

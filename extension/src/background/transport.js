@@ -7,6 +7,8 @@ import { detectPII } from '../../dev2/pii-patterns.js';
 import { captureTabState } from './captureService.js';
 import { maybeSaveDemoScreenshot } from './demoCapture.js';
 import { VISION_TIMEOUT_MS } from '../shared/constants.js';
+import { createMacroStore, chromeLocalAdapter } from './macroStore.js';
+import { handleMacroMessage, MACRO_MESSAGE_TYPES } from './macroMessages.js';
 
 const BACKEND_URL = 'http://localhost:8000';
 const ANALYZE_ENDPOINT = '/analyze';
@@ -49,8 +51,28 @@ const TIMEOUT_MS = 30000;
 // function's own header comment for the full reasoning; this file does
 // not re-derive or re-check tiering itself, it only stores what it's
 // given.
-const resumeStateByTab = new Map(); // tabId -> { sessionId, taskInstruction, backendStepNumber, stepNumber, pendingTierTwoValues, storedAt }
+const resumeStateByTab = new Map(); // tabId -> { sessionId, taskInstruction, backendStepNumber, stepNumber, pendingTierTwoValues, macro, storedAt }
 const RESUME_STATE_TTL_MS = 30 * 60 * 1000; // matches dev2/session-vault-manager.js's DEFAULT_SESSION_TTL_MS
+
+// Run totals carried across a navigation (numbers only; anything else is dropped).
+const METRIC_KEYS = ['llm_calls', 'plan_ms', 'replay_steps', 'replay_validate_ms', 'exec_ms', 'final_ms', 'total_ms'];
+function sanitizeRunMetrics(m) {
+    const src = m && typeof m === 'object' ? m : {};
+    const out = {};
+    for (const k of METRIC_KEYS) out[k] = typeof src[k] === 'number' && Number.isFinite(src[k]) && src[k] >= 0 && src[k] < 1e9 ? src[k] : 0;
+    return out;
+}
+
+// Task macros (durable workflows). Storage + validation live HERE, in the
+// background worker; content scripts reach them only through MACRO_* messages,
+// and the origin is always derived from the message sender (macroMessages.js).
+let macroStore = null;
+function getMacroStore() {
+    if (macroStore) return macroStore;
+    const storage = chromeLocalAdapter();
+    macroStore = storage ? createMacroStore({ storage }) : null;
+    return macroStore;
+}
 
 async function getBackendApiKey() {
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
@@ -470,6 +492,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
               // extractPendingTierTwoValues) — same Map, same one-shot/TTL
               // rules as every other field here; no new storage location.
               pendingTierTwoValues: Array.isArray(message.pendingTierTwoValues) ? message.pendingTierTwoValues : [],
+              // Macro recording/replay state (see macro/session.js toResume): indexes and hashes only,
+              // held in this in-memory Map like everything else here. Bounded; anything else is dropped.
+              macro: message.macro && typeof message.macro === 'object' && JSON.stringify(message.macro).length <= 60 * 1024 ? message.macro : null,
+              metrics: sanitizeRunMetrics(message.metrics),
               storedAt: Date.now(),
           });
           sendResponse({ success: true });
@@ -510,6 +536,13 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
           chrome.tabs.create({ url: chrome.runtime.getURL('src/panel/auditDashboard.html') });
           sendResponse({ success: true });
           return false;
+      }
+
+      if (typeof message.type === 'string' && MACRO_MESSAGE_TYPES.has(message.type)) {
+          handleMacroMessage({ store: getMacroStore(), sender, message, extensionId: chrome.runtime.id })
+              .then(sendResponse)
+              .catch(() => sendResponse({ ok: false, error: 'internal_error' }));
+          return true; // async response
       }
 
       if (message.type === 'OPEN_SETTINGS') {

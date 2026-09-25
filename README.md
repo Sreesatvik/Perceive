@@ -132,6 +132,19 @@ Chrome-extension packaging requirement), and the two must stay identical.
 
 ---
 
+## Workflows (saved task macros)
+
+A completed task can be saved as a **workflow** and replayed later without asking the LLM to plan every step. It is opt-in and only ever a planning shortcut.
+
+- **Off by default.** Turn on *Workflows* in the floating panel. After a clean run, Perceive asks (native dialog, with a step summary) before saving anything.
+- **Replay is always your choice.** If a workflow exists for the same task on the same site, the panel offers *Run workflow* / *Plan with AI*. Nothing replays automatically.
+- **Same safety as a planned run.** Every replayed step is sent to the server as a *proposed action* and goes through the same validation, PII guard, risk policy and audit as an LLM action. Risky steps ask for confirmation **every** time. After the last step the LLM still confirms completion, and the existing completion checks run.
+- **No secrets stored.** A workflow contains only keyed hashes and references: a target descriptor (hashed label, form/landmark context, sensitivity), a value *reference* (a token slot such as "the task's PASSWORD", or a word span of your own task text), and a postcondition per step. Values, labels, page text and the task itself are never saved. Values come from the *new* task each time.
+- **Fails closed.** A target must match every recorded anchor and be unique; otherwise the replay stops and the LLM finishes the task. A policy rejection quarantines the workflow.
+- **Storage.** `chrome.storage.local`, owned by the background worker, isolated per origin (derived from the browser, never from page content), bounded (20 per site, 50 sites, 32 KB each), integrity-checked, versioned, deletable from the panel.
+
+Limits and design notes: `extension/src/macro/`, `extension/src/background/macroStore.js`, and the tests under `extension/tests/test-macro-*.js` and `server/tests/test_macro_replay.py`.
+
 ## Testing
 
 ```powershell

@@ -1,4 +1,5 @@
 import os
+import re
 import traceback
 import logging
 import time
@@ -61,6 +62,150 @@ def enforce_rate_limit(request: Request):
 
 LLM_CONCURRENCY_LIMIT = 5
 _llm_semaphore = asyncio.Semaphore(LLM_CONCURRENCY_LIMIT)
+
+async def _validate_and_finalize(payload: ClientPayload, session, action: ActionInstruction, replay=None) -> ServerResponse:
+    """Everything that happens to a PROPOSED action after planning — shared by
+    the LLM path and macro replay so there is exactly one validation/policy/
+    audit pipeline. `action` is untrusted regardless of who proposed it.
+
+    Raises ValueError (hallucinated target / bad step sequencing),
+    HTTPException(422) for policy or PII rejections. On success the step is
+    recorded in session history and the ServerResponse is returned.
+    """
+    audit_extra = {"replay": True, "macro_id": replay.macro_id, "step_index": replay.step_index} if replay is not None else {}
+    # Additional semantic validation
+    if action.target_element_id:
+        valid_ids = [el.element_id for el in payload.dom_summary.elements]
+        if action.target_element_id not in valid_ids:
+            # Deliberately id-free: ids are webpage-controlled strings.
+            raise ValueError("Hallucinated target_element_id (not present in dom_summary)")
+
+    # Fail-closed guard against the LLM echoing or hallucinating a
+    # raw-looking PII value instead of a semantic token. This is
+    # rejected outright (422), not retried like a hallucinated
+    # target — a raw value in the value field is a policy
+    # violation, not a transient parsing failure.
+    if action.type in ("type", "select_custom"):
+        violated_type = value_field_violates_pii_guard(action.value)
+        if violated_type:
+            await log_audit_event_async(
+                session_id=payload.session_id,
+                step_number=payload.step_number,
+                instruction=payload.task_instruction,
+                action={"error": f"Rejected: value field matched raw {violated_type} shape, not a valid token"},
+                confidence=0.0,
+                payload_notes=[n.model_dump() for n in payload.detection_confidence_notes]
+            )
+            raise HTTPException(
+                status_code=422,
+                detail=f"Action value field matched a raw {violated_type} shape instead of a valid semantic token. Rejected."
+            )
+
+    # Server-authoritative risk tier override / enforcement
+    target_el = None
+    if action.target_element_id:
+        target_el = next((el for el in payload.dom_summary.elements if el.element_id == action.target_element_id), None)
+
+    # The server, not the LLM, is the final authority: it can
+    # escalate risk, and reject an action outright.
+    assessment = assess_action(action.model_dump(), target_el.model_dump() if target_el else None)
+    if assessment.rejection:
+        await log_audit_event_async(
+            session_id=payload.session_id,
+            step_number=payload.step_number,
+            instruction=payload.task_instruction,
+            action={"event_type": "POLICY_REJECT", "rule": assessment.rejection, "action_type": action.type, **audit_extra},
+            confidence=0.0,
+            payload_notes=[]
+        )
+        raise HTTPException(status_code=422, detail=f"Action rejected by security policy: {assessment.rejection}")
+    action.risk_tier = assessment.risk_tier
+    action.risk_reasons = assessment.reasons
+    await log_audit_event_async(
+        session_id=payload.session_id,
+        step_number=payload.step_number,
+        instruction=payload.task_instruction,
+        action={"event_type": "POLICY_DECISION", "risk_tier": action.risk_tier, "action_type": action.type, "reasons": assessment.reasons, **audit_extra},
+        confidence=0.0,
+        payload_notes=[]
+    )
+
+    # Record step to session history
+    session.add_step(payload.step_number, payload.task_instruction, action)
+
+    # Log the event
+    await log_audit_event_async(
+        session_id=payload.session_id,
+        step_number=payload.step_number,
+        instruction=payload.task_instruction,
+        action={**action.model_dump(), **audit_extra},
+        confidence=0.90,
+        payload_notes=[n.model_dump() for n in payload.detection_confidence_notes]
+    )
+
+    # Best-effort demo/audit artifact persistence — never allowed
+    # to affect the response, so any failure here is swallowed.
+    # save_redacted_image() already catches its own internal
+    # exceptions and returns None on failure; this try/except is
+    # extra insurance against something unexpected (e.g. a bad
+    # session_id causing an OS-level path error).
+    try:
+        saved_path = save_redacted_image(payload.session_id, payload.step_number, payload.redacted_image_base64)
+        if saved_path:
+            logger.info(f"Saved redacted image artifact: {saved_path}")
+            await log_audit_event_async(
+                session_id=payload.session_id,
+                step_number=payload.step_number,
+                instruction=payload.task_instruction,
+                action={"event_type": "REDACTION_COMPLETE", "artifact_path": saved_path},
+                confidence=0.0,
+                payload_notes=[]
+            )
+    except Exception:
+        logger.warning("Failed to save redacted image artifact", exc_info=True)
+
+    response = ServerResponse(
+        session_id=payload.session_id,
+        step_number=payload.step_number + 1,
+        action=action,
+        confidence=0.90 
+    )
+    return response
+
+async def _replay_step(payload: ClientPayload, session) -> ServerResponse:
+    pa, meta = payload.proposed_action, payload.replay
+    ids = {"macro_id": meta.macro_id, "step_index": meta.step_index, "total_steps": meta.total_steps}
+    try:
+        # risk_tier is a required field of the action model; the server derives the
+        # real tier itself (policy.assess_action), exactly as for an LLM action.
+        action = ActionInstruction(
+            type=pa.type, target_element_id=pa.target_element_id, value=pa.value,
+            risk_tier="safe", reasoning_short=f"macro replay step {meta.step_index + 1}/{meta.total_steps}",
+        )
+    except ValidationError:
+        await log_audit_event_async(
+            session_id=payload.session_id, step_number=payload.step_number, instruction=payload.task_instruction,
+            action={"event_type": "MACRO_STEP_REJECTED", "reason": "invalid_proposed_action", **ids},
+            confidence=0.0, payload_notes=[],
+        )
+        raise HTTPException(status_code=422, detail="Proposed macro action is invalid")
+
+    await log_audit_event_async(
+        session_id=payload.session_id, step_number=payload.step_number, instruction=payload.task_instruction,
+        action={"event_type": "MACRO_STEP_VALIDATED", "action_type": pa.type, **ids},
+        confidence=0.0, payload_notes=[],
+    )
+    try:
+        return await _validate_and_finalize(payload, session, action, replay=meta)
+    except ValueError:
+        # e.g. target not on the current page, or step sequencing. Never retried.
+        await log_audit_event_async(
+            session_id=payload.session_id, step_number=payload.step_number, instruction=payload.task_instruction,
+            action={"event_type": "MACRO_STEP_REJECTED", "reason": "target_not_in_page_or_sequence", **ids},
+            confidence=0.0, payload_notes=[],
+        )
+        raise HTTPException(status_code=422, detail="Proposed macro action rejected: target not present on the page")
+
 
 @app.post("/analyze", response_model=ServerResponse, dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)])
 async def analyze_step(payload: ClientPayload):
@@ -199,6 +344,13 @@ async def analyze_step(payload: ClientPayload):
                 detail="Step number > 1 but no session history found. Did the client regenerate session_id mid-task?"
             )
         
+        # Macro replay: the client proposes the next recorded step instead of
+        # asking the LLM. It goes through the SAME validation/policy/audit
+        # pipeline (_validate_and_finalize) — no LLM call, no retries, and no
+        # separate security path. A proposal is untrusted, like LLM output.
+        if payload.proposed_action is not None:
+            return await _replay_step(payload, session)
+
         last_exception: Optional[Exception] = None
         
         from groq import RateLimitError, APIError, APIStatusError
@@ -217,104 +369,7 @@ async def analyze_step(payload: ClientPayload):
                     payload_notes=[]
                 )
 
-                # Additional semantic validation
-                if action.target_element_id:
-                    valid_ids = [el.element_id for el in payload.dom_summary.elements]
-                    if action.target_element_id not in valid_ids:
-                        # Deliberately id-free: ids are webpage-controlled strings.
-                        raise ValueError("Hallucinated target_element_id (not present in dom_summary)")
-
-                # Fail-closed guard against the LLM echoing or hallucinating a
-                # raw-looking PII value instead of a semantic token. This is
-                # rejected outright (422), not retried like a hallucinated
-                # target — a raw value in the value field is a policy
-                # violation, not a transient parsing failure.
-                if action.type in ("type", "select_custom"):
-                    violated_type = value_field_violates_pii_guard(action.value)
-                    if violated_type:
-                        await log_audit_event_async(
-                            session_id=payload.session_id,
-                            step_number=payload.step_number,
-                            instruction=payload.task_instruction,
-                            action={"error": f"Rejected: value field matched raw {violated_type} shape, not a valid token"},
-                            confidence=0.0,
-                            payload_notes=[n.model_dump() for n in payload.detection_confidence_notes]
-                        )
-                        raise HTTPException(
-                            status_code=422,
-                            detail=f"Action value field matched a raw {violated_type} shape instead of a valid semantic token. Rejected."
-                        )
-
-                # Server-authoritative risk tier override / enforcement
-                target_el = None
-                if action.target_element_id:
-                    target_el = next((el for el in payload.dom_summary.elements if el.element_id == action.target_element_id), None)
-                
-                # The server, not the LLM, is the final authority: it can
-                # escalate risk, and reject an action outright.
-                assessment = assess_action(action.model_dump(), target_el.model_dump() if target_el else None)
-                if assessment.rejection:
-                    await log_audit_event_async(
-                        session_id=payload.session_id,
-                        step_number=payload.step_number,
-                        instruction=payload.task_instruction,
-                        action={"event_type": "POLICY_REJECT", "rule": assessment.rejection, "action_type": action.type},
-                        confidence=0.0,
-                        payload_notes=[]
-                    )
-                    raise HTTPException(status_code=422, detail=f"Action rejected by security policy: {assessment.rejection}")
-                action.risk_tier = assessment.risk_tier
-                action.risk_reasons = assessment.reasons
-                await log_audit_event_async(
-                    session_id=payload.session_id,
-                    step_number=payload.step_number,
-                    instruction=payload.task_instruction,
-                    action={"event_type": "POLICY_DECISION", "risk_tier": action.risk_tier, "action_type": action.type, "reasons": assessment.reasons},
-                    confidence=0.0,
-                    payload_notes=[]
-                )
-
-                # Record step to session history
-                session.add_step(payload.step_number, payload.task_instruction, action)
-
-                # Log the event
-                await log_audit_event_async(
-                    session_id=payload.session_id,
-                    step_number=payload.step_number,
-                    instruction=payload.task_instruction,
-                    action=action.model_dump(),
-                    confidence=0.90,
-                    payload_notes=[n.model_dump() for n in payload.detection_confidence_notes]
-                )
-
-                # Best-effort demo/audit artifact persistence — never allowed
-                # to affect the response, so any failure here is swallowed.
-                # save_redacted_image() already catches its own internal
-                # exceptions and returns None on failure; this try/except is
-                # extra insurance against something unexpected (e.g. a bad
-                # session_id causing an OS-level path error).
-                try:
-                    saved_path = save_redacted_image(payload.session_id, payload.step_number, payload.redacted_image_base64)
-                    if saved_path:
-                        logger.info(f"Saved redacted image artifact: {saved_path}")
-                        await log_audit_event_async(
-                            session_id=payload.session_id,
-                            step_number=payload.step_number,
-                            instruction=payload.task_instruction,
-                            action={"event_type": "REDACTION_COMPLETE", "artifact_path": saved_path},
-                            confidence=0.0,
-                            payload_notes=[]
-                        )
-                except Exception:
-                    logger.warning("Failed to save redacted image artifact", exc_info=True)
-
-                response = ServerResponse(
-                    session_id=payload.session_id,
-                    step_number=payload.step_number + 1,
-                    action=action,
-                    confidence=0.90 
-                )
-                return response
+                return await _validate_and_finalize(payload, session, action)
                 
             except (ValueError, ValidationError) as ve:
                 # Covers Pydantic ValidationError and our custom ValueError
@@ -416,7 +471,51 @@ async def health_check():
 #                      has no visibility into at all. See orchestrator.js.
 # A fixed allow-list keeps this endpoint from becoming a generic arbitrary
 # client-log sink.
-ALLOWED_CLIENT_EVENT_TYPES = {"FIREWALL_BLOCK", "ACTION_EXECUTED"}
+# Macro lifecycle events are reported by the client too, but — unlike the two
+# above — their `details` are validated against a strict allow-list: numbers,
+# booleans, enum-like codes and a uuid only. Free text is never accepted, so
+# these events cannot be used to smuggle page text or secrets into the audit
+# chain.
+MACRO_EVENT_TYPES = {
+    "MACRO_LOOKUP", "MACRO_CREATED", "MACRO_SAVE_DECLINED", "MACRO_REPLAY_STARTED", "MACRO_STEP_STARTED", "MACRO_STEP_FAILED",
+    "MACRO_REPLAY_ABORTED", "MACRO_REPLAY_SUCCEEDED", "MACRO_FALLBACK_TO_LLM", "MACRO_CORRUPT", "MACRO_QUARANTINED",
+}
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_CODE_RE = re.compile(r"^[a-z0-9_]{1,60}$")
+
+
+def _num(lo, hi, integer=False):
+    def check(v):
+        return (isinstance(v, int) and not isinstance(v, bool) if integer else isinstance(v, (int, float)) and not isinstance(v, bool)) and lo <= v <= hi
+    return check
+
+
+_MACRO_DETAIL_RULES = {
+    "macro_id": lambda v: isinstance(v, str) and bool(_UUID_RE.match(v)),
+    "step_index": _num(0, 19, True), "total_steps": _num(0, 20, True), "steps": _num(0, 20, True), "count": _num(0, 1000, True),
+    "llm_calls": _num(0, 100, True), "dropped": _num(0, 1000, True),
+    "reason": lambda v: isinstance(v, str) and bool(_CODE_RE.match(v)),
+    "phase": lambda v: v in ("lookup", "step", "postcondition", "final", "resume"),
+    "mode": lambda v: v in ("normal", "replay"),
+    "hit": lambda v: isinstance(v, bool),
+    "lookup_ms": _num(0, 600000), "resolve_ms": _num(0, 600000), "exec_ms": _num(0, 600000), "plan_ms": _num(0, 600000),
+    "final_ms": _num(0, 600000), "total_ms": _num(0, 3600000),
+}
+
+
+def _validate_macro_details(details) -> dict:
+    if details is None:
+        return {}
+    if not isinstance(details, dict):
+        raise HTTPException(status_code=400, detail="macro event details must be an object")
+    for k, v in details.items():
+        rule = _MACRO_DETAIL_RULES.get(k)
+        if rule is None or not rule(v):
+            raise HTTPException(status_code=400, detail=f"macro event detail '{str(k)[:30]}' is not allowed or has an invalid value")
+    return details
+
+
+ALLOWED_CLIENT_EVENT_TYPES = {"FIREWALL_BLOCK", "ACTION_EXECUTED"} | MACRO_EVENT_TYPES
 
 class PipelineEventRequest(_BaseModel):
     step_number: int
@@ -427,11 +526,12 @@ class PipelineEventRequest(_BaseModel):
 async def report_pipeline_event(session_id: str, body: PipelineEventRequest):
     if body.event_type not in ALLOWED_CLIENT_EVENT_TYPES:
         raise HTTPException(status_code=400, detail=f"event_type must be one of {sorted(ALLOWED_CLIENT_EVENT_TYPES)}")
+    details = _validate_macro_details(body.details) if body.event_type in MACRO_EVENT_TYPES else (body.details or {})
     await log_audit_event_async(
         session_id=session_id,
         step_number=body.step_number,
         instruction="",
-        action={"event_type": body.event_type, **(body.details or {})},
+        action={"event_type": body.event_type, **details},
         confidence=0.0,
         payload_notes=[]
     )
