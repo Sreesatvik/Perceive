@@ -62,6 +62,7 @@ const TEMPLATE = `
     </div>
     <button class="act run-btn">Run Task</button>
     <div class="status" role="status">● Ready</div>
+    <button class="sec overlay-btn" aria-pressed="false">Vision Overlay: OFF</button>
     <button class="sec dash-btn">Open audit dashboard</button>
     <details class="settings">
       <summary>Backend settings</summary>
@@ -85,7 +86,7 @@ function formatReason(reason) {
  * Mounts the single panel for this content-script context. Returns the
  * existing instance if one was already mounted (no duplicates, ever).
  */
-export function mountPanel({ runTask, win = window, chromeApi = globalThis.chrome, store = sessionStore(chromeApi) } = {}) {
+export function mountPanel({ runTask, overlay = null, win = window, chromeApi = globalThis.chrome, store = sessionStore(chromeApi) } = {}) {
   if (win.__perceivePanel) return win.__perceivePanel;
 
   const doc = win.document;
@@ -108,6 +109,9 @@ export function mountPanel({ runTask, win = window, chromeApi = globalThis.chrom
     });
     host.classList.toggle('min', state.minimized);
     $('.min-btn').innerHTML = state.minimized ? '&#9633;' : '&#8211;';
+    $('.overlay-btn').textContent = `Vision Overlay: ${state.overlay ? 'ON' : 'OFF'}`;
+    $('.overlay-btn').setAttribute('aria-pressed', String(state.overlay));
+    if (overlay) overlay.setEnabled(state.overlay); // idempotent; no-op when unchanged
   };
   const persist = () => saveState(store, state);
   const update = (patch, save = true) => {
@@ -214,6 +218,7 @@ export function mountPanel({ runTask, win = window, chromeApi = globalThis.chrom
   // --- window controls / links ---
   $('.min-btn').addEventListener('click', () => update({ minimized: !state.minimized }));
   $('.close-btn').addEventListener('click', () => update({ open: false }));
+  $('.overlay-btn').addEventListener('click', () => update({ overlay: !state.overlay }));
   $('.dash-btn').addEventListener('click', () => {
     try { chromeApi.runtime.sendMessage({ type: 'OPEN_DASHBOARD' }, () => { void chromeApi.runtime.lastError; }); } catch (_e) { /* ignore */ }
   });

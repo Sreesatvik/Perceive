@@ -4,6 +4,7 @@ import { startMutationTracking, stopMutationTracking } from './domIndex.js';
 import { checkInstructionCoverageAgainstDom } from './taskCompletionCoverage.js';
 import { RETRY_CONFIG, SEND_PAYLOAD_TIMEOUT_MS } from '../shared/constants.js';
 import { mountPanel } from './panel/panel.js';
+import { createOverlay } from './overlay/overlay.js';
 
 import { getVaultForSession, endSession } from '../../dev2/session-vault-manager.js';
 import { processPageForRedaction } from '../../dev2/redaction-engine.js';
@@ -98,11 +99,12 @@ async function captureOnce(sessionId, stepNumber) {
   const captureStartTime = Date.now();
   // The floating panel must never appear in the screenshot (it would be OCR'd).
   let bgResponse;
-  if (panel) await panel.suspendForCapture();
+  await Promise.all([panel && panel.suspendForCapture(), overlay && overlay.suspendForCapture()]);
   try {
     bgResponse = await sendMessageAsync({ type: 'CAPTURE_TAB_STATE', sessionId, stepNumber });
   } finally {
     if (panel) panel.resumeAfterCapture();
+    if (overlay) overlay.resumeAfterCapture();
   }
 
   if (bgResponse === null) {
@@ -149,7 +151,10 @@ async function captureOnce(sessionId, stepNumber) {
     .filter((el) => isRectInViewport(el.getBoundingClientRect(), window.innerWidth, window.innerHeight));
   const domSnapshotTime = Date.now();
 
-  return { snapshot: { elements, canvas }, captureStartTime, domSnapshotTime };
+  // Viewport at capture time, so the overlay can keep its boxes glued to the
+  // page if the user scrolls afterwards (boxes are viewport-relative).
+  const viewport = { scrollX: window.scrollX, scrollY: window.scrollY, vw: window.innerWidth, vh: window.innerHeight };
+  return { snapshot: { elements, canvas, viewport }, captureStartTime, domSnapshotTime };
 }
 
 /**
@@ -403,6 +408,9 @@ async function buildSanitizedPayload(snapshot, sessionId, taskInstruction, stepN
   mark('perceive:step:dom-and-redaction:start');
   const result = processPageForRedaction(snapshot.elements, snapshot.canvas, vault, { faces, ocrLines }, originConfirmedLabels);
   mark('perceive:step:dom-and-redaction:end');
+  // Feed the overlay the redaction result we ALREADY have (no extra vision
+  // work). It only reads box + category + confidence; never text.
+  if (overlay) overlay.update(result, snapshot.viewport);
   measure('perceive:step:dom-and-redaction', 'perceive:step:dom-and-redaction:start', 'perceive:step:dom-and-redaction:end');
 
   // Bug found live: give the LLM a real, DOM-grounded completion signal
@@ -1256,8 +1264,9 @@ function startTask(taskInstruction, resumeState = null) {
 
 // One floating panel per content-script context (mountPanel is idempotent).
 // UI only — task execution stays in runTaskLoop via startTask.
+const overlay = (typeof document !== 'undefined' && !IS_TEST_MODE) ? createOverlay() : null;
 const panel = (typeof document !== 'undefined' && !IS_TEST_MODE)
-  ? mountPanel({ runTask: (instruction) => startTask(instruction) })
+  ? mountPanel({ runTask: (instruction) => startTask(instruction), overlay })
   : null;
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
