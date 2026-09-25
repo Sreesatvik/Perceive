@@ -126,6 +126,26 @@ await t('settings button routes OPEN_SETTINGS; page key handlers never see keys 
   assert.strictEqual(pageSaw, 0);
 });
 
+await t('requestSecret opens the panel, resolves the value once, clears the input; cancel gives null', async () => {
+  const { panel, q } = setup();
+  await panel.ready;
+  assert.strictEqual(panel.getState().open, false);
+  const p1 = panel.requestSecret('re-enter password');
+  assert.strictEqual(panel.getState().open, true);
+  assert.ok(q('.secret').classList.contains('show'));
+  q('.secret-input').value = 'hunter2';
+  q('.secret-ok').click();
+  assert.strictEqual(await p1, 'hunter2');
+  assert.strictEqual(q('.secret-input').value, '');
+  assert.ok(!q('.secret').classList.contains('show'));
+  const p2 = panel.requestSecret('again');
+  q('.secret-cancel').click();
+  assert.strictEqual(await p2, null);
+  const p3 = panel.requestSecret('empty');
+  q('.secret-ok').click();
+  assert.strictEqual(await p3, null, 'empty input counts as cancel');
+});
+
 await t('drag moves via header, ignores control buttons, stays in viewport, persists', async () => {
   const { panel, q, ev, data } = setup({ saved: { x: 100, y: 100, width: 300, height: 300, open: true } });
   await panel.ready;

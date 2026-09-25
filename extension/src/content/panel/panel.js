@@ -23,7 +23,11 @@ const CSS = `
   border-radius: 4px; cursor: pointer; font-size: 14px; }
 .header button:hover { background: #34373d; color: #fff; }
 .body { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 10px; min-height: 0; overflow: auto; }
-:host(.min) .body, :host(.min) .grip { display: none; }
+:host(.min) .body, :host(.min) .secret { display: none; flex-direction: column; gap: 6px; padding: 8px; background: #2b2417; border: 1px solid #6b5a2a; border-radius: 4px; }
+.secret.show { display: flex; }
+.secret .row { display: flex; gap: 6px; }
+.secret .row button { flex: 1; }
+.grip { display: none; }
 textarea, input { box-sizing: border-box; width: 100%; background: #262626; color: #eaeaea; border: 1px solid #3a3a3a;
   border-radius: 4px; padding: 8px; font: 12px inherit; }
 textarea { flex: 1; min-height: 60px; resize: none; }
@@ -51,6 +55,11 @@ const TEMPLATE = `
   </div>
   <div class="body">
     <textarea class="task" placeholder="Describe a task, e.g. Log in with username 'x' and password 'y'"></textarea>
+    <div class="secret" role="alertdialog">
+      <div class="secret-msg"></div>
+      <input type="password" class="secret-input" autocomplete="off">
+      <div class="row"><button class="act secret-ok">Continue</button><button class="sec secret-cancel">Cancel</button></div>
+    </div>
     <button class="act run-btn">Run Task</button>
     <div class="status" role="status">● Ready</div>
     <button class="sec dash-btn">Open audit dashboard</button>
@@ -180,6 +189,28 @@ export function mountPanel({ runTask, win = window, chromeApi = globalThis.chrom
   };
   $('.run-btn').addEventListener('click', submit);
 
+  // Asks the user to re-enter a Tier-1 value (e.g. a password) the page
+  // reload wiped from the in-memory vault. Resolves with the value, or null
+  // if cancelled. The value is handed only to the caller (which puts it in
+  // the vault); the input is cleared as soon as it is submitted.
+  let pendingSecret = null;
+  const closeSecret = (value) => {
+    $('.secret').classList.remove('show');
+    $('.secret-input').value = '';
+    if (pendingSecret) { pendingSecret(value); pendingSecret = null; }
+  };
+  $('.secret-ok').addEventListener('click', () => closeSecret($('.secret-input').value || null));
+  $('.secret-cancel').addEventListener('click', () => closeSecret(null));
+  $('.secret-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') closeSecret($('.secret-input').value || null); });
+  const requestSecret = (message) => {
+    if (pendingSecret) pendingSecret(null); // superseded
+    update({ open: true, minimized: false });
+    $('.secret-msg').textContent = message;
+    $('.secret').classList.add('show');
+    setStatus('⏸ Waiting for you', 'run');
+    return new Promise((resolve) => { pendingSecret = resolve; });
+  };
+
   // --- window controls / links ---
   $('.min-btn').addEventListener('click', () => update({ minimized: !state.minimized }));
   $('.close-btn').addEventListener('click', () => update({ open: false }));
@@ -223,7 +254,7 @@ export function mountPanel({ runTask, win = window, chromeApi = globalThis.chrom
     if (win.requestAnimationFrame) win.requestAnimationFrame(() => win.requestAnimationFrame(() => { clearTimeout(t); resolve(); }));
   });
   const api = {
-    host, toggle, trackTask, submit, setStatus, showResult,
+    host, toggle, trackTask, submit, setStatus, showResult, requestSecret,
     getState: () => ({ ...state }),
     ready: null,
     async suspendForCapture() {

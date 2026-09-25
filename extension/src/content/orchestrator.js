@@ -288,6 +288,22 @@ function extractPendingTierTwoValues(tokenizedInstruction, vault) {
   return pending;
 }
 
+/**
+ * After a navigation the fresh vault can't resolve a Tier-1 token (password,
+ * card, aadhaar, otp) — by design those are never persisted across pages.
+ * Prompts the user in the panel for the value and restores it into THIS
+ * page's in-memory vault only. Returns true if a value was restored.
+ */
+async function restoreTier1FromUser(action, vault) {
+  if (!panel || action.type !== 'type' || typeof action.value !== 'string') return false;
+  const m = /^\[([A-Z_]+)_[a-z0-9]+\]$/.exec(action.value);
+  if (!m || !TIER_1_TYPES.has(m[1])) return false;
+  const secret = await panel.requestSecret(`This page was reloaded, so Perceive no longer has your ${m[1].toLowerCase()}. Re-enter it to continue (it stays in this tab's memory only).`);
+  if (!secret) return false;
+  vault.restoreToken(action.value, secret);
+  return true;
+}
+
 function mark(name) {
   if (typeof performance !== 'undefined' && performance.mark) performance.mark(name);
 }
@@ -1065,6 +1081,12 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                     } else {
                         const perceivedElement = payload.dom_summary?.elements?.find(el => el.element_id === actionResponse.action.target_element_id) || null;
                         result = await executeAction(actionResponse.action, resolveToken, perceivedElement);
+                        // A page navigation wipes the vault, and Tier-1 values
+                        // are deliberately never carried across it — so ask the
+                        // user to re-enter it instead of failing the task.
+                        if (!result.success && result.error === 'unresolvable_token' && await restoreTier1FromUser(actionResponse.action, vault)) {
+                            result = await executeAction(actionResponse.action, resolveToken, perceivedElement);
+                        }
                     }
 
                     // Phase D.3: patch the dashboard card already broadcast above
