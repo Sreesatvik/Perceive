@@ -116,6 +116,16 @@ await t('dashboard button routes OPEN_DASHBOARD to the background', async () => 
   assert.deepStrictEqual(sent.map((m) => m.type), ['OPEN_DASHBOARD']);
 });
 
+await t('settings button routes OPEN_SETTINGS; page key handlers never see keys typed in the panel', async () => {
+  const { win, panel, q, sent } = setup();
+  q('.settings-tab-btn').click();
+  assert.deepStrictEqual(sent.map((m) => m.type), ['OPEN_SETTINGS']);
+  let pageSaw = 0;
+  win.addEventListener('keydown', () => { pageSaw++; }, true); // registered after the panel
+  q('.key-input').dispatchEvent(new win.KeyboardEvent('keydown', { key: 'a', bubbles: true, composed: true }));
+  assert.strictEqual(pageSaw, 0);
+});
+
 await t('drag moves via header, ignores control buttons, stays in viewport, persists', async () => {
   const { panel, q, ev, data } = setup({ saved: { x: 100, y: 100, width: 300, height: 300, open: true } });
   await panel.ready;

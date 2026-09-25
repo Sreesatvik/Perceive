@@ -59,6 +59,7 @@ const TEMPLATE = `
       <input type="password" class="key-input" placeholder="Backend API key (X-API-Key)">
       <button class="sec save-key-btn">Save key</button>
       <div class="key-status"></div>
+      <button class="sec settings-tab-btn">Open settings in a tab</button>
     </details>
   </div>
   <div class="grip"></div>
@@ -108,7 +109,14 @@ export function mountPanel({ runTask, win = window, chromeApi = globalThis.chrom
   };
 
   // Keep page hotkeys from firing while typing in the panel.
-  for (const ev of ['keydown', 'keyup', 'keypress']) host.addEventListener(ev, (e) => e.stopPropagation());
+  // Capture phase on window so we win over page listeners registered after us
+  // (a page listener registered earlier can still intercept — see the
+  // "Open settings in a tab" fallback below).
+  for (const ev of ['keydown', 'keyup', 'keypress']) {
+    win.addEventListener(ev, (e) => {
+      if (e.composedPath && e.composedPath().includes(host)) e.stopImmediatePropagation();
+    }, true);
+  }
 
   // --- drag / resize (pointer events on the window, so a fast drag can't escape the handle) ---
   const track = (onMove) => {
@@ -177,6 +185,12 @@ export function mountPanel({ runTask, win = window, chromeApi = globalThis.chrom
   $('.close-btn').addEventListener('click', () => update({ open: false }));
   $('.dash-btn').addEventListener('click', () => {
     try { chromeApi.runtime.sendMessage({ type: 'OPEN_DASHBOARD' }, () => { void chromeApi.runtime.lastError; }); } catch (_e) { /* ignore */ }
+  });
+
+  // Fallback if the host page interferes with typing here: the popup page,
+  // opened as a normal tab, has the same key field on a page we control.
+  $('.settings-tab-btn').addEventListener('click', () => {
+    try { chromeApi.runtime.sendMessage({ type: 'OPEN_SETTINGS' }, () => { void chromeApi.runtime.lastError; }); } catch (_e) { /* ignore */ }
   });
 
   // --- API key (same chrome.storage.local key the popup uses) ---

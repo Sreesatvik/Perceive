@@ -512,6 +512,12 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
           return false;
       }
 
+      if (message.type === 'OPEN_SETTINGS') {
+          chrome.tabs.create({ url: chrome.runtime.getURL('src/popup/popup.html') });
+          sendResponse({ success: true });
+          return false;
+      }
+
       if (message.type === 'END_SESSION') {
           sessionContext.delete(message.sessionId);
           endSessionOnBackend(message.sessionId, message.reason)
