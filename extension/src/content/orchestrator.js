@@ -22,6 +22,7 @@ import {
 import { detectFaces } from '../vision/visionPipeline.js';
 import { runOcr } from '../vision/ocrPipeline.js';
 import { getVisionResultCached, clearVisionCache } from '../vision/visionCache.js';
+import { createVisionScheduler, measureLoopLagMs } from '../vision/visionScheduler.js';
 import {
   getConfirmedSensitiveLabels,
   recordConfirmedSensitiveLabel,
@@ -37,6 +38,22 @@ import { summarizeVisionStatus, countFindings, summarizeRawPiiStatus } from '../
 // (out of scope for D.3) — it only observes their known, distinctly-
 // prefixed console.error() failure messages from the outside.
 let lastVisionStatus = { faceDetectionFailed: false, ocrFailed: false };
+
+// Resource-adaptive pacing of the expensive vision pass (see
+// vision/visionScheduler.js). It only ever delays the START of the next fresh
+// pass under measured pressure; it never skips a pass, reuses an older
+// result for a changed frame, or touches redaction/tokenization/policy.
+// Decisions are logged as performance metadata only (numbers + state names).
+const visionScheduler = createVisionScheduler({
+  onDecision: (event) => console.info('[Perceive]', event.event, event),
+});
+
+async function waitForVisionSlot() {
+  const d = visionScheduler.decide();
+  if (d.shouldRefresh) return;
+  console.info('[Perceive] vision_schedule_wait', { wait_ms: d.waitMs, pressure_state: d.state, reason: d.reason });
+  await delay(d.waitMs);
+}
 
 // Local-only on-screen value relay (separate feature, NOT part of the
 // redaction/network pipeline below). Holds the raw text OCR recognized on
@@ -362,20 +379,34 @@ async function buildSanitizedPayload(snapshot, sessionId, taskInstruction, stepN
     const originalConsoleError = console.error;
     let faceDetectionFailed = false;
     let ocrFailed = false;
+    let visionTimedOut = false; // scheduler signal: an engine hit its own timeout guard
     console.error = (...args) => {
       const first = args[0];
       if (typeof first === 'string') {
+        const isFailure = first.includes('Face detection failed') || first.includes('OCR failed');
         if (first.includes('Face detection failed')) faceDetectionFailed = true;
         if (first.includes('OCR failed')) ocrFailed = true;
+        // Only the error's message is inspected, and only for the phrase
+        // "timed out" — no page content is read or kept.
+        if (isFailure && args.slice(1).some((a) => /timed out/i.test(String((a && a.message) || a)))) visionTimedOut = true;
       }
       originalConsoleError.apply(console, args);
     };
     try {
+      const lagMs = await measureLoopLagMs();
+      visionScheduler.markStarted();
+      const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : NaN;
       const [faceResults, ocrResults] = await Promise.all([
         detectFaces(snapshot.canvas),
         runOcr(snapshot.canvas),
       ]);
       lastVisionStatus = { faceDetectionFailed, ocrFailed };
+      // Feed the scheduler timing metadata only (never results/text).
+      visionScheduler.record({
+        durationMs: typeof performance !== 'undefined' && performance.now ? performance.now() - t0 : undefined,
+        timedOut: visionTimedOut,
+        lagMs,
+      });
       return { faces: faceResults, ocrLines: ocrResults };
     } finally {
       console.error = originalConsoleError;
@@ -919,6 +950,11 @@ export async function runTaskLoop(taskInstruction, captureOverride = null, resum
                     // artifact naming — same value used for the backend
                     // request in step 2 below.
                     const requestStepNumber = backendStepNumber + 1;
+
+                    // 0. Adaptive pacing: under measured vision pressure, wait
+                    // BEFORE capturing so the frame, DOM and vision pass all
+                    // stay consistent with each other. Never skips vision.
+                    await waitForVisionSlot();
 
                     // 1. Capture
                     const snapshot = captureOverride
