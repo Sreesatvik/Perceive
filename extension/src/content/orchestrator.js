@@ -3,6 +3,7 @@ import { requiresConfirmation, requestConfirmation } from './confirmationUI.js';
 import { startMutationTracking, stopMutationTracking } from './domIndex.js';
 import { checkInstructionCoverageAgainstDom } from './taskCompletionCoverage.js';
 import { RETRY_CONFIG, SEND_PAYLOAD_TIMEOUT_MS } from '../shared/constants.js';
+import { mountPanel } from './panel/panel.js';
 
 import { getVaultForSession, endSession } from '../../dev2/session-vault-manager.js';
 import { processPageForRedaction } from '../../dev2/redaction-engine.js';
@@ -95,7 +96,14 @@ const CAPTURE_DOM_SKEW_THRESHOLD_MS = 150;
  */
 async function captureOnce(sessionId, stepNumber) {
   const captureStartTime = Date.now();
-  const bgResponse = await sendMessageAsync({ type: 'CAPTURE_TAB_STATE', sessionId, stepNumber });
+  // The floating panel must never appear in the screenshot (it would be OCR'd).
+  let bgResponse;
+  if (panel) await panel.suspendForCapture();
+  try {
+    bgResponse = await sendMessageAsync({ type: 'CAPTURE_TAB_STATE', sessionId, stepNumber });
+  } finally {
+    if (panel) panel.resumeAfterCapture();
+  }
 
   if (bgResponse === null) {
     // Fallback: plain-webpage test harness — no background worker available
@@ -1205,27 +1213,35 @@ if (IS_TEST_MODE) {
 
 console.log(`[Orchestrator] Capture mode: ${USE_MOCK_CAPTURE ? 'MOCK' : 'REAL'}`);
 
+// Shared entry for a task run, used by the popup's RUN_TASK message, the
+// floating panel, and post-navigation resume. Resolves with the run result
+// and best-effort notifies the popup (if still open) via TASK_RESULT.
+function startTask(taskInstruction, resumeState = null) {
+  const capture = USE_MOCK_CAPTURE ? () => mockDev1.captureCurrentState() : captureRealTabState;
+  return runTaskLoop(taskInstruction, capture, resumeState).then((result) => {
+    // Best-effort notification to the popup (if still open) so the user
+    // learns why a task stopped rather than being left guessing.
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      try {
+        chrome.runtime.sendMessage({ type: 'TASK_RESULT', result }, () => { void chrome.runtime.lastError; });
+      } catch (_e) {
+        // Non-fatal: no listener currently attached.
+      }
+    }
+    return result;
+  });
+}
+
+// One floating panel per content-script context (mountPanel is idempotent).
+// UI only — task execution stays in runTaskLoop via startTask.
+const panel = (typeof document !== 'undefined' && !IS_TEST_MODE)
+  ? mountPanel({ runTask: (instruction) => startTask(instruction) })
+  : null;
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'RUN_TASK') {
-    const capture = USE_MOCK_CAPTURE ? () => mockDev1.captureCurrentState() : captureRealTabState;
-    runTaskLoop(message.taskInstruction, capture).then((result) => {
-      // Best-effort notification to the popup (if still open) so the user
-      // learns why a task stopped rather than being left guessing —
-      // particularly for UNRESOLVED_SENSITIVE_REFERENCE, which requires
-      // them to retype the task with an explicit credential.
-      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-        try {
-          chrome.runtime.sendMessage({ type: 'TASK_RESULT', result }, () => {
-            // Swallow "Receiving end does not exist" when the popup is closed.
-            void chrome.runtime.lastError;
-          });
-        } catch (_e) {
-          // Non-fatal: no listener currently attached.
-        }
-      }
-    }).catch((err) => {
-      console.error('[Orchestrator] runTaskLoop rejected:', err);
-    });
+    const p = startTask(message.taskInstruction);
+    if (panel) panel.trackTask(p);
     sendResponse({ started: true });
     return true;
   }
@@ -1270,19 +1286,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessag
     if (!resumeState) return;
 
     console.log(`[Orchestrator] Resuming task after navigation (session ${resumeState.sessionId}, step ${resumeState.stepNumber})`);
-    const capture = USE_MOCK_CAPTURE ? () => mockDev1.captureCurrentState() : captureRealTabState;
-    runTaskLoop(resumeState.taskInstruction, capture, resumeState).then((result) => {
-      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-        try {
-          chrome.runtime.sendMessage({ type: 'TASK_RESULT', result }, () => {
-            void chrome.runtime.lastError;
-          });
-        } catch (_e) {
-          // Non-fatal: no listener currently attached.
-        }
-      }
-    }).catch((err) => {
-      console.error('[Orchestrator] Resumed runTaskLoop rejected:', err);
-    });
+    const p = startTask(resumeState.taskInstruction, resumeState);
+    if (panel) panel.trackTask(p);
   });
 }

@@ -42,7 +42,7 @@
     }
   ],
   "action": {
-    "default_popup": "src/popup/popup.html"
+    "default_title": "Toggle Perceive panel"
   },
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"

@@ -1,0 +1,240 @@
+// Floating in-page agent panel. UI only: it never touches the vault,
+// redaction, or action execution — a task run is delegated to the injected
+// `runTask` (orchestrator.js's startTask).
+//
+// Privacy note: the panel is visible on the page, so it would be captured by
+// chrome.tabs.captureVisibleTab and OCR'd along with everything else. The
+// orchestrator therefore calls suspendForCapture()/resumeAfterCapture()
+// around every capture, and the task textarea is cleared the moment a task
+// is submitted so a raw credential typed into it never lingers on screen.
+import { loadState, saveState, clampState, sessionStore } from './panelState.js';
+
+export const HOST_ID = 'perceive-agent-panel-host';
+
+const CSS = `
+:host { all: initial; }
+.panel { box-sizing: border-box; width: 100%; height: 100%; display: flex; flex-direction: column;
+  background: #1a1a1a; color: #eaeaea; border: 1px solid #3a3a3a; border-radius: 8px; overflow: hidden;
+  font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; box-shadow: 0 8px 28px rgba(0,0,0,.45); }
+.header { display: flex; align-items: center; gap: 6px; padding: 8px 10px; background: #222; cursor: move;
+  user-select: none; touch-action: none; }
+.title { flex: 1; font-weight: 600; font-size: 13px; }
+.header button { width: 24px; height: 24px; padding: 0; background: transparent; color: #aaa; border: 0;
+  border-radius: 4px; cursor: pointer; font-size: 14px; }
+.header button:hover { background: #34373d; color: #fff; }
+.body { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 10px; min-height: 0; overflow: auto; }
+:host(.min) .body, :host(.min) .grip { display: none; }
+textarea, input { box-sizing: border-box; width: 100%; background: #262626; color: #eaeaea; border: 1px solid #3a3a3a;
+  border-radius: 4px; padding: 8px; font: 12px inherit; }
+textarea { flex: 1; min-height: 60px; resize: none; }
+button.act { padding: 8px; background: #28a745; color: #fff; border: 0; border-radius: 4px; cursor: pointer; font-size: 13px; }
+button.act:hover:not(:disabled) { background: #218838; }
+button.act:disabled { opacity: .6; cursor: default; }
+button.sec { padding: 6px; background: #2a2d33; color: #eaeaea; border: 0; border-radius: 4px; cursor: pointer; font-size: 11px; }
+button.sec:hover { background: #34373d; }
+.status { font-size: 11px; padding: 6px 8px; background: #262626; border-radius: 4px; color: #7fd77f; word-break: break-word; }
+.status.err { color: #f08a8a; }
+.status.run { color: #f0d98a; }
+details { font-size: 11px; color: #999; }
+summary { cursor: pointer; user-select: none; }
+details input { margin: 6px 0; }
+.grip { position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; touch-action: none;
+  background: linear-gradient(135deg, transparent 50%, #666 50%, #666 60%, transparent 60%, transparent 70%, #666 70%, #666 80%, transparent 80%); }
+`;
+
+const TEMPLATE = `
+<div class="panel">
+  <div class="header" part="header">
+    <span class="title">Perceive</span>
+    <button class="min-btn" title="Minimize" aria-label="Minimize">&#8211;</button>
+    <button class="close-btn" title="Close" aria-label="Close">&#10005;</button>
+  </div>
+  <div class="body">
+    <textarea class="task" placeholder="Describe a task, e.g. Log in with username 'x' and password 'y'"></textarea>
+    <button class="act run-btn">Run Task</button>
+    <div class="status" role="status">● Ready</div>
+    <button class="sec dash-btn">Open audit dashboard</button>
+    <details class="settings">
+      <summary>Backend settings</summary>
+      <input type="password" class="key-input" placeholder="Backend API key (X-API-Key)">
+      <button class="sec save-key-btn">Save key</button>
+      <div class="key-status"></div>
+    </details>
+  </div>
+  <div class="grip"></div>
+</div>`;
+
+function formatReason(reason) {
+  if (reason && typeof reason !== 'string') {
+    try { return JSON.stringify(reason); } catch (_e) { return String(reason); }
+  }
+  return reason || 'unknown error';
+}
+
+/**
+ * Mounts the single panel for this content-script context. Returns the
+ * existing instance if one was already mounted (no duplicates, ever).
+ */
+export function mountPanel({ runTask, win = window, chromeApi = globalThis.chrome, store = sessionStore(chromeApi) } = {}) {
+  if (win.__perceivePanel) return win.__perceivePanel;
+
+  const doc = win.document;
+  const host = doc.createElement('div');
+  host.id = HOST_ID;
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = `<style>${CSS}</style>${TEMPLATE}`;
+  const $ = (sel) => root.querySelector(sel);
+
+  let state = clampState({}, win.innerWidth, win.innerHeight);
+  let running = false;
+  let touched = false; // user acted before persisted state finished loading
+
+  const apply = () => {
+    Object.assign(host.style, {
+      all: 'initial', position: 'fixed', zIndex: '2147483647', boxSizing: 'border-box',
+      left: `${state.x}px`, top: `${state.y}px`, width: `${state.width}px`,
+      height: state.minimized ? '' : `${state.height}px`,
+      display: state.open ? 'block' : 'none',
+    });
+    host.classList.toggle('min', state.minimized);
+    $('.min-btn').innerHTML = state.minimized ? '&#9633;' : '&#8211;';
+  };
+  const persist = () => saveState(store, state);
+  const update = (patch, save = true) => {
+    touched = true;
+    state = clampState({ ...state, ...patch }, win.innerWidth, win.innerHeight);
+    apply();
+    if (save) persist();
+  };
+
+  // Keep page hotkeys from firing while typing in the panel.
+  for (const ev of ['keydown', 'keyup', 'keypress']) host.addEventListener(ev, (e) => e.stopPropagation());
+
+  // --- drag / resize (pointer events on the window, so a fast drag can't escape the handle) ---
+  const track = (onMove) => {
+    const move = (e) => onMove(e);
+    const up = () => {
+      win.removeEventListener('pointermove', move, true);
+      win.removeEventListener('pointerup', up, true);
+      persist();
+    };
+    win.addEventListener('pointermove', move, true);
+    win.addEventListener('pointerup', up, true);
+  };
+  $('.header').addEventListener('pointerdown', (e) => {
+    if (e.target.closest && e.target.closest('button')) return; // no drag from controls
+    const dx = e.clientX - state.x;
+    const dy = e.clientY - state.y;
+    track((m) => update({ x: m.clientX - dx, y: m.clientY - dy }, false));
+  });
+  $('.grip').addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const sx = e.clientX, sy = e.clientY, sw = state.width, sh = state.height;
+    track((m) => update({ width: sw + m.clientX - sx, height: sh + m.clientY - sy }, false));
+  });
+  win.addEventListener('resize', () => update({}, false));
+
+  // --- status / task ---
+  const setStatus = (text, kind = '') => {
+    const el = $('.status');
+    el.textContent = text;
+    el.className = `status ${kind}`.trim();
+  };
+  const setRunning = (v) => {
+    running = v;
+    $('.run-btn').disabled = v;
+  };
+  const showResult = (result) => {
+    setRunning(false);
+    if (!result) return setStatus('⚠ Task ended with no result', 'err');
+    if (result.success) return setStatus(`✓ Task complete${result.steps ? ` (${result.steps} steps)` : ''}`);
+    setStatus(result.reason === 'UNRESOLVED_SENSITIVE_REFERENCE'
+      ? `⚠ ${result.message}`
+      : `⚠ Task failed: ${formatReason(result.reason)}`, 'err');
+  };
+  // Shows running state for a task promise the orchestrator started (also
+  // used for tasks resumed after a page navigation).
+  const trackTask = (promise) => {
+    setRunning(true);
+    setStatus('● Running...', 'run');
+    return Promise.resolve(promise).then(showResult, (err) => {
+      setRunning(false);
+      setStatus(`⚠ ${err && err.message ? err.message : err}`, 'err');
+    });
+  };
+  const submit = () => {
+    if (running) return null;
+    const task = $('.task');
+    const instruction = task.value.trim();
+    if (!instruction) { setStatus('Enter a task first', 'err'); return null; }
+    task.value = ''; // never leave a typed credential on screen (see header note)
+    return trackTask(runTask(instruction));
+  };
+  $('.run-btn').addEventListener('click', submit);
+
+  // --- window controls / links ---
+  $('.min-btn').addEventListener('click', () => update({ minimized: !state.minimized }));
+  $('.close-btn').addEventListener('click', () => update({ open: false }));
+  $('.dash-btn').addEventListener('click', () => {
+    try { chromeApi.runtime.sendMessage({ type: 'OPEN_DASHBOARD' }, () => { void chromeApi.runtime.lastError; }); } catch (_e) { /* ignore */ }
+  });
+
+  // --- API key (same chrome.storage.local key the popup uses) ---
+  const keyStatus = $('.key-status');
+  const local = chromeApi && chromeApi.storage && chromeApi.storage.local;
+  if (local) {
+    Promise.resolve(local.get('backendApiKey')).then((r) => {
+      if (r && r.backendApiKey) $('.key-input').value = r.backendApiKey;
+      else { $('.settings').open = true; keyStatus.textContent = 'Not set — tasks will fail without this.'; }
+    }).catch(() => {});
+  }
+  $('.save-key-btn').addEventListener('click', async () => {
+    const value = $('.key-input').value.trim();
+    if (!value) { keyStatus.textContent = 'Enter a key first'; return; }
+    await local.set({ backendApiKey: value });
+    keyStatus.textContent = '✓ Saved';
+  });
+
+  // --- visibility API used by the toolbar toggle and the capture path ---
+  const toggle = () => update({ open: !state.open });
+  const attach = () => { if (!host.isConnected) (doc.documentElement || doc).appendChild(host); };
+  attach();
+  // Re-attach the SAME host if a SPA/framework wipes it; never creates a second one.
+  if (typeof win.MutationObserver === 'function' && doc.documentElement) {
+    new win.MutationObserver(() => attach()).observe(doc.documentElement, { childList: true });
+  }
+
+  const frame = () => new Promise((resolve) => {
+    const t = setTimeout(resolve, 100); // rAF never fires in a hidden tab; don't hang capture
+    if (win.requestAnimationFrame) win.requestAnimationFrame(() => win.requestAnimationFrame(() => { clearTimeout(t); resolve(); }));
+  });
+  const api = {
+    host, toggle, trackTask, submit, setStatus, showResult,
+    getState: () => ({ ...state }),
+    ready: null,
+    async suspendForCapture() {
+      if (!state.open) return;
+      host.style.visibility = 'hidden';
+      await frame();
+    },
+    resumeAfterCapture() { host.style.visibility = ''; },
+  };
+  win.__perceivePanel = api;
+
+  if (chromeApi && chromeApi.runtime && chromeApi.runtime.onMessage) {
+    chromeApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message && message.type === 'TOGGLE_PANEL') {
+        toggle();
+        sendResponse({ ok: true, open: state.open });
+      }
+    });
+  }
+
+  apply();
+  api.ready = loadState(store).then((saved) => {
+    if (touched) return;
+    state = clampState(saved, win.innerWidth, win.innerHeight);
+    apply();
+  });
+  return api;
+}

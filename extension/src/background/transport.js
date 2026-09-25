@@ -506,6 +506,12 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
           return false;
       }
 
+      if (message.type === 'OPEN_DASHBOARD') {
+          chrome.tabs.create({ url: chrome.runtime.getURL('src/panel/auditDashboard.html') });
+          sendResponse({ success: true });
+          return false;
+      }
+
       if (message.type === 'END_SESSION') {
           sessionContext.delete(message.sessionId);
           endSessionOnBackend(message.sessionId, message.reason)
@@ -539,5 +545,39 @@ if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onRemoved) {
     }
     // A closed tab can never come back to consume its own resume state.
     resumeStateByTab.delete(closedTabId);
+  });
+}
+
+// --- Toolbar icon = toggle for the in-page panel ---
+//
+// manifest.json declares no default_popup, so action.onClicked fires. If the
+// content script can't answer (restricted pages like chrome://, the Web
+// Store, PDF viewer, or a tab opened before the extension loaded) we fall
+// back to the classic popup, which owns the error explanation for those
+// cases. The popup is set only for the duration of openPopup() so the next
+// click toggles the panel again.
+const POPUP_PATH = 'src/popup/popup.html';
+
+async function openFallbackPopup() {
+  try {
+    await chrome.action.setPopup({ popup: POPUP_PATH });
+    await chrome.action.openPopup();
+  } catch (e) {
+    console.warn('[Transport] Could not open fallback popup:', e && e.message);
+  } finally {
+    chrome.action.setPopup({ popup: '' }).catch(() => {});
+  }
+}
+
+if (typeof chrome !== 'undefined' && chrome.action && chrome.action.onClicked) {
+  // Lets content scripts use chrome.storage.session (panel geometry).
+  if (chrome.storage && chrome.storage.session && chrome.storage.session.setAccessLevel) {
+    chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' }).catch(() => {});
+  }
+  chrome.action.onClicked.addListener((tab) => {
+    if (!tab || tab.id === undefined) { openFallbackPopup(); return; }
+    chrome.tabs.sendMessage(tab.id, { type: 'TOGGLE_PANEL' }, (response) => {
+      if (chrome.runtime.lastError || !response || !response.ok) openFallbackPopup();
+    });
   });
 }
