@@ -107,6 +107,9 @@ class ActionInstruction(BaseModel):
     value: Optional[str] = None
     risk_tier: RiskTier
     reasoning_short: str
+    # Set by the SERVER (policy.assess_action) on every action; whatever the
+    # LLM puts here is overwritten. Deterministic codes only, never page text.
+    risk_reasons: List[str] = Field(default_factory=list)
 
     @field_validator("risk_tier", mode="before")
     @classmethod

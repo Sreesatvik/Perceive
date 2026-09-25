@@ -77,7 +77,10 @@ def test_analyze_endpoint_validation_error(mock_generate_action, client):
 
     response = client.post("/analyze", json=payload)
     assert response.status_code == 500
-    assert "Mocked failure" in response.json()["detail"]
+    # The upstream error TEXT is deliberately not echoed back (it can carry
+    # LLM/webpage-derived strings); only its type is reported.
+    assert "Mocked failure" not in response.json()["detail"]
+    assert "FakeError" in response.json()["detail"]
     assert mock_generate_action.call_count == 3  # MAX_RETRIES
 
 
@@ -214,7 +217,8 @@ def test_analyze_endpoint_hallucinated_target(mock_generate_action, client):
     response = client.post("/analyze", json=payload)
     # The server should catch the ValueError, retry 3 times, and fail with 500
     assert response.status_code == 500
-    assert "fake-id" in response.json()["detail"]
+    # Neither the hallucinated id nor the page's real ids appear in the error.
+    assert "fake-id" not in response.json()["detail"]
     assert mock_generate_action.call_count == 3
 
 

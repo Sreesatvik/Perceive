@@ -15,7 +15,8 @@ from .session import get_or_create_session, clear_session, get_session_lock
 from .logger import log_audit_event_async
 from .artifact_store import save_redacted_image
 from .auth import require_api_key
-from .policy import evaluate_action_risk, value_field_violates_pii_guard
+from .policy import assess_action, value_field_violates_pii_guard
+from .injection import scan_payload, summarize
 from .config import settings
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,19 @@ async def analyze_step(payload: ClientPayload):
         payload_notes=[]
     )
 
+    # Prompt-injection tripwires over every webpage-derived string. Metadata
+    # only (source/category/severity/rule/count) - never the text itself.
+    injection_scan = scan_payload(payload)
+    if injection_scan["all"]:
+        await log_audit_event_async(
+            session_id=payload.session_id,
+            step_number=payload.step_number,
+            instruction=payload.task_instruction,
+            action={"event_type": "INJECTION_SIGNALS", "signals": summarize(injection_scan["all"])},
+            confidence=0.0,
+            payload_notes=[]
+        )
+
     async with session_lock:
 
         # Phase C.2(c): narrow, structural-only field-mapping fallback.
@@ -148,7 +162,7 @@ async def analyze_step(payload: ClientPayload):
                     session_id=payload.session_id,
                     step_number=payload.step_number,
                     instruction=payload.task_instruction,
-                    action={"error": f"field_mapping_request failed: {e}"},
+                    action={"error": f"field_mapping_request failed: {type(e).__name__}"},
                     confidence=0.0,
                     payload_notes=[n.model_dump() for n in payload.detection_confidence_notes]
                 )
@@ -207,7 +221,8 @@ async def analyze_step(payload: ClientPayload):
                 if action.target_element_id:
                     valid_ids = [el.element_id for el in payload.dom_summary.elements]
                     if action.target_element_id not in valid_ids:
-                        raise ValueError(f"Hallucinated target_element_id '{action.target_element_id}'. Must be one of {valid_ids}")
+                        # Deliberately id-free: ids are webpage-controlled strings.
+                        raise ValueError("Hallucinated target_element_id (not present in dom_summary)")
 
                 # Fail-closed guard against the LLM echoing or hallucinating a
                 # raw-looking PII value instead of a semantic token. This is
@@ -235,12 +250,26 @@ async def analyze_step(payload: ClientPayload):
                 if action.target_element_id:
                     target_el = next((el for el in payload.dom_summary.elements if el.element_id == action.target_element_id), None)
                 
-                action.risk_tier = evaluate_action_risk(action.model_dump(), target_el.model_dump() if target_el else None)
+                # The server, not the LLM, is the final authority: it can
+                # escalate risk, and reject an action outright.
+                assessment = assess_action(action.model_dump(), target_el.model_dump() if target_el else None)
+                if assessment.rejection:
+                    await log_audit_event_async(
+                        session_id=payload.session_id,
+                        step_number=payload.step_number,
+                        instruction=payload.task_instruction,
+                        action={"event_type": "POLICY_REJECT", "rule": assessment.rejection, "action_type": action.type},
+                        confidence=0.0,
+                        payload_notes=[]
+                    )
+                    raise HTTPException(status_code=422, detail=f"Action rejected by security policy: {assessment.rejection}")
+                action.risk_tier = assessment.risk_tier
+                action.risk_reasons = assessment.reasons
                 await log_audit_event_async(
                     session_id=payload.session_id,
                     step_number=payload.step_number,
                     instruction=payload.task_instruction,
-                    action={"event_type": "POLICY_DECISION", "risk_tier": action.risk_tier, "action_type": action.type},
+                    action={"event_type": "POLICY_DECISION", "risk_tier": action.risk_tier, "action_type": action.type, "reasons": assessment.reasons},
                     confidence=0.0,
                     payload_notes=[]
                 )
@@ -289,7 +318,7 @@ async def analyze_step(payload: ClientPayload):
                 
             except (ValueError, ValidationError) as ve:
                 # Covers Pydantic ValidationError and our custom ValueError
-                print(f"=== RETRY {attempt + 1}/{MAX_RETRIES} FAILED: {type(ve).__name__}: {ve} ===")
+                print(f"=== RETRY {attempt + 1}/{MAX_RETRIES} FAILED: {type(ve).__name__} ===")
                 last_exception = ve
                 continue
             except RateLimitError as e:
@@ -350,7 +379,7 @@ async def analyze_step(payload: ClientPayload):
                 raise HTTPException(status_code=500, detail="Internal server error")
                 
         # If we hit the max retries, fail
-        logger.error(f"Failed to generate a valid action after {MAX_RETRIES} attempts. Last error: {str(last_exception)}", exc_info=True)
+        logger.error(f"Failed to generate a valid action after {MAX_RETRIES} attempts. Last error type: {type(last_exception).__name__}")
         await log_audit_event_async(
             session_id=payload.session_id,
             step_number=payload.step_number,
@@ -361,7 +390,7 @@ async def analyze_step(payload: ClientPayload):
         )
         raise HTTPException(
             status_code=500,
-            detail=f"Internal server error: {last_exception}"
+            detail=f"Internal server error: could not produce a valid action ({type(last_exception).__name__})"
         )
 
 @app.exception_handler(ValidationError)

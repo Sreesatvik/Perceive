@@ -22,6 +22,14 @@ class Session:
             })
             self.last_step = step_number
         
+    def get_history_records(self) -> List[Dict[str, Any]]:
+        """Structured prior steps for the LLM prompt (JSON-encoded there, so a
+        page-chosen element id can't masquerade as prompt text)."""
+        return [
+            {"step": s["step_number"], "action": s["action"]["type"], "target": s["action"].get("target_element_id")}
+            for s in self.history
+        ]
+
     def get_context_string(self) -> str:
         if not self.history:
             return "No previous steps in this session."

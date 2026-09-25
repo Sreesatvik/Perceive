@@ -32,7 +32,7 @@ def test_raw_email_shape_rejected():
 
 # --- Integration tests through /analyze (main.py wiring + 422 status code) ---
 
-def _payload(value, session_id="policy-guard-session"):
+def _payload(value, session_id="policy-guard-session", sensitive=False):
     return {
         "session_id": session_id,
         "task_instruction": "type into field",
@@ -44,7 +44,8 @@ def _payload(value, session_id="policy-guard-session"):
                     "element_id": "input-1",
                     "tag": "input",
                     "role": "textbox",
-                    "is_sensitive": False,
+                    "is_sensitive": sensitive,
+                    **({"sensitivity_type": "CARD_NUMBER", "sensitivity_tier": 1} if sensitive else {}),
                     "bounding_box": {"x": 10, "y": 10, "w": 100, "h": 50}
                 }
             ]
@@ -77,7 +78,11 @@ def test_analyze_allows_valid_token_value(mock_generate_action, client):
         risk_tier="safe",
         reasoning_short="typing tokenized value"
     )
-    response = client.post("/analyze", json=_payload("[CARD_NUMBER_a83f]", "policy-guard-session-2"))
+    # A Tier-1 token resolves to the RAW value in the browser, so it is only
+    # allowed into a field the client classified as sensitive (here: a card
+    # field). The non-sensitive-target case is rejected — see
+    # test_prompt_injection_hardening.py.
+    response = client.post("/analyze", json=_payload("[CARD_NUMBER_a83f]", "policy-guard-session-2", sensitive=True))
     assert response.status_code == 200
 
 

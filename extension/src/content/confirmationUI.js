@@ -51,10 +51,20 @@ export async function requestConfirmation(action) {
     // page script can intercept, override, or capture events for — a real
     // security boundary the browser itself enforces, not just styling.
     const targetDescription = action.target_element_id ? ` on target '${action.target_element_id}'` : '';
+    // Reason CODES are set by Perceive's server policy (a fixed vocabulary,
+    // sanitized here anyway); reasoning_short is free text written by the AI,
+    // which can be steered by the web page - so it is shown, but labeled as
+    // unverified and length-capped, and never as the basis for approval.
+    const codes = Array.isArray(action.risk_reasons)
+        ? action.risk_reasons.map((c) => String(c).replace(/[^a-z0-9_]/gi, '').slice(0, 60)).filter(Boolean)
+        : [];
+    const policyLine = codes.length ? `Flagged by Perceive policy: ${codes.join(', ')}\n\n` : '';
+    const reasoning = String(action.reasoning_short || 'No reasoning provided.').slice(0, 300);
     const message =
         `Perceive agent wants to execute:\n\n` +
         `${action.type}${targetDescription}\n\n` +
-        `Reason: ${action.reasoning_short || 'No reasoning provided.'}`;
+        policyLine +
+        `AI-provided reason (unverified - may be influenced by the web page):\n${reasoning}`;
 
     return window.confirm(message);
 }

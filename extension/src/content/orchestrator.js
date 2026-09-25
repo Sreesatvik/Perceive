@@ -5,6 +5,7 @@ import { checkInstructionCoverageAgainstDom } from './taskCompletionCoverage.js'
 import { RETRY_CONFIG, SEND_PAYLOAD_TIMEOUT_MS } from '../shared/constants.js';
 import { mountPanel } from './panel/panel.js';
 import { createOverlay } from './overlay/overlay.js';
+import { extractPageStatusText } from './pageStatus.js';
 
 import { getVaultForSession, endSession } from '../../dev2/session-vault-manager.js';
 import { processPageForRedaction } from '../../dev2/redaction-engine.js';
@@ -784,61 +785,6 @@ function verifyTaskCompletion(taskInstruction, domSummary) {
 // banner should never legitimately contain PII, but if this ever matched
 // something that does, it is dropped entirely rather than sent, per this
 // project's fail-closed principle.
-function isElementVisible(el) {
-  if (!el) return false;
-  // Deliberately style-only (no getBoundingClientRect check): jsdom
-  // (used by this project's own unit tests) never computes real layout,
-  // so rect width/height is always 0 there regardless of actual CSS,
-  // which would make this always report "not visible" under test even
-  // though the exact same markup renders fine in real Chrome. Computed
-  // display/visibility is sufficient for this function's actual job
-  // (was a toggled status banner shown or not?) and works identically in
-  // both environments.
-  const style = window.getComputedStyle(el);
-  return style.display !== 'none' && style.visibility !== 'hidden';
-}
-
-function extractPageStatusText() {
-  if (typeof document === 'undefined') return null;
-
-  const parts = [];
-  if (document.title) parts.push(document.title.trim());
-
-  const heading = document.querySelector('h1, h2');
-  if (heading && isElementVisible(heading) && heading.textContent) parts.push(heading.textContent.trim());
-
-  // Real bug found live (2nd pass): the first version of this selector
-  // only matched ARIA roles / a fixed class list (.success/.confirmation/
-  // etc). The actual test fixture's confirmation banner is
-  // `<div id="status" style="display:none">Phone number updated.</div>`,
-  // toggled to display:block on click — matching NEITHER role NOR class,
-  // so page_status_text was silently always empty and this whole fix did
-  // nothing. Broadened to also match common id/class SUBSTRING
-  // conventions (status/message/confirm/success/error/alert/notice), and
-  // — critically — now requires the element to actually be VISIBLE
-  // (display != none, visibility != hidden, non-zero box) before its text
-  // counts, since querySelector finds a hidden element just fine and this
-  // must never report "updated" before the update actually happened.
-  const STATUS_SELECTOR =
-    '[role="status"], [role="alert"], [aria-live], ' +
-    '[id*="status" i], [id*="message" i], [id*="confirm" i], [id*="success" i], [id*="error" i], [id*="alert" i], [id*="notice" i], ' +
-    '[class*="status"], [class*="message"], [class*="confirm"], [class*="success"], [class*="error"], [class*="alert"], [class*="notice"]';
-  const statusEl = Array.from(document.querySelectorAll(STATUS_SELECTOR))
-    .find((el) => isElementVisible(el) && el.textContent && el.textContent.trim());
-  if (statusEl) parts.push(statusEl.textContent.trim());
-
-  const combined = parts.filter(Boolean).join(' | ').slice(0, 300);
-  if (!combined) return null;
-
-  // Defense in depth: never forward this if it happens to contain
-  // anything PII-shaped (e.g. a raw credential leaking into a heading on
-  // some unexpected page) — drop the whole field rather than partially
-  // redact free text we don't control the shape of.
-  if (detectPII(combined).length > 0) return null;
-
-  return combined;
-}
-
 // resumeState (mid-task navigation resume, see transport.js's
 // resumeStateByTab): when present, this run continues an existing server
 // session instead of starting a fresh one. `taskInstruction` in that case

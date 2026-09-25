@@ -5,6 +5,8 @@ import os
 import asyncio
 from datetime import datetime
 
+from .injection import audit_safe_action, audit_safe_notes, audit_safe_text
+
 logger = logging.getLogger(__name__)
 
 # Basic setup for JSONL logging
@@ -54,6 +56,14 @@ def log_audit_event(session_id: str, step_number: int, instruction: str, action:
         sanitized_action = dict(action) if isinstance(action, dict) else action
         if isinstance(sanitized_action, dict) and "value" in sanitized_action:
             sanitized_action["value"] = "[REDACTED]"
+        # Central sink: page- or LLM-authored strings (reasoning, element ids,
+        # error text) never reach the log verbatim if they carry an injection
+        # signal or a raw-PII shape, and are length-capped either way.
+        if isinstance(sanitized_action, dict):
+            sanitized_action = audit_safe_action(sanitized_action)
+            if "error" in sanitized_action:
+                sanitized_action["error"] = audit_safe_text(sanitized_action["error"], "reasoning", max_len=200)
+        payload_notes = audit_safe_notes(payload_notes) if isinstance(payload_notes, list) else payload_notes
 
         instruction_str = instruction if instruction is not None else ""
         instruction_hash = hashlib.sha256(instruction_str.encode()).hexdigest()
