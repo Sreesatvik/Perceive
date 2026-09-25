@@ -1,6 +1,7 @@
 export const ACTION_TYPES = {
     CLICK: 'click',
     TYPE: 'type',
+    SELECT_CUSTOM: 'select_custom',
     SCROLL: 'scroll',
     WAIT: 'wait',
     ASK_USER_CONFIRMATION: 'ask_user_confirmation',

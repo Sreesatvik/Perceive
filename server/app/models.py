@@ -10,7 +10,7 @@ RoleType = str
 SensitivityTier = Literal[1, 2, 3]
 SensitivityType = Literal["PASSWORD", "CARD_NUMBER", "EMAIL", "NAME", "AMOUNT", "PHONE", "AADHAAR", "OTP", "IFSC", "UNKNOWN"]
 DetectionMethod = Literal["dom_heuristic", "vision_model", "ocr_regex"]
-ActionType = Literal["click", "type", "scroll", "wait", "ask_user_confirmation", "task_complete", "task_failed"]
+ActionType = Literal["click", "type", "select_custom", "scroll", "wait", "ask_user_confirmation", "task_complete", "task_failed"]
 RiskTier = Literal["safe", "risky"]
 
 # -------------------------------------------------------------------
@@ -121,10 +121,10 @@ class ActionInstruction(BaseModel):
 
     @model_validator(mode='after')
     def check_required_fields_based_on_type(self):
-        if self.type in ["click", "type"] and not self.target_element_id:
+        if self.type in ["click", "type", "select_custom"] and not self.target_element_id:
             raise ValueError(f"target_element_id is required for action type '{self.type}'")
-        if self.type == "type" and self.value is None:
-            raise ValueError("value is required for 'type' action")
+        if self.type in ("type", "select_custom") and self.value is None:
+            raise ValueError(f"value is required for '{self.type}' action")
         return self
 
 class ServerResponse(BaseModel):

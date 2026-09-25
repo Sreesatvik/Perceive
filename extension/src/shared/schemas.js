@@ -19,7 +19,7 @@ export function validateActionResponse(response, expectedSessionId, expectedStep
 
   if (response.step_number !== expectedStep + 1) throw new Error('Step mismatch');
   if (!response.action || typeof response.action !== 'object') throw new Error('Missing action');
-  const validTypes = ['click','type','scroll','wait','ask_user_confirmation','task_complete','task_failed'];
+  const validTypes = ['click','type','select_custom','scroll','wait','ask_user_confirmation','task_complete','task_failed'];
   if (!validTypes.includes(response.action.type)) throw new Error('Invalid action type');
   if (!['safe','risky'].includes(response.action.risk_tier)) throw new Error('Invalid risk tier');
   return true;

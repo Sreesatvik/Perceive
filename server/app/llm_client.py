@@ -59,7 +59,7 @@ Your task is to analyze the user's instruction and the current state of the webp
 
 You MUST output your response as a single, flat JSON object with EXACTLY these fields (no nesting, no wrapping array, no extra top-level keys):
 {
-    "type": "click" | "type" | "scroll" | "wait" | "ask_user_confirmation" | "task_complete" | "task_failed",
+    "type": "click" | "type" | "select_custom" | "scroll" | "wait" | "ask_user_confirmation" | "task_complete" | "task_failed",
     "target_element_id": "<element_id from dom_summary, or null>",
     "value": "<text to type, only for type actions, or null>",
     "risk_tier": "safe" | "risky",
@@ -70,6 +70,8 @@ Example valid response:
 {"type": "click", "target_element_id": "checkout-submit-btn", "value": null, "risk_tier": "safe", "reasoning_short": "Clicking submit to complete the checkout form."}
 
 Do NOT wrap this object in an array. Do NOT wrap it under a key like "actions" or "action". Return exactly one flat JSON object matching the shape above, nothing else.
+
+DROPDOWNS: For a native <select> element (tag "select"), use "type" with the visible option text (or its value) as "value" — never "click" the select. For a custom dropdown (a button with aria-haspopup="listbox", or an input with role "combobox"), use "select_custom" with the target being the dropdown trigger and "value" the option's visible text. Both accept a semantic token as the value, like "type". If the action fails, EXECUTION FEEDBACK will say why (e.g. option_not_found) — then pick a different option text rather than repeating it.
 
 MULTI-STEP INSTRUCTIONS: A task instruction may describe a SEQUENCE of sub-goals, not just one (e.g. "log in, THEN go to the profile page, THEN update the phone number" — look for words like "then", "and then", "after that", commas separating distinct actions, or simply multiple distinct things being asked for). When it does, treat every named sub-goal as required. Do NOT return "task_complete" just because the FIRST sub-goal succeeded (e.g. a successful login) — that only means the instruction is partially done. Before returning "task_complete", check the CURRENT DOM Summary against every remaining sub-goal: if the DOM Summary doesn't yet show you're on the page, or looking at the field, that a later sub-goal requires, the task is NOT complete — take the next action needed to move toward that sub-goal instead (e.g. navigate to the required page). If you are genuinely uncertain whether a sub-goal has been satisfied, prefer taking another concrete action over declaring "task_complete" — only conclude once the DOM Summary itself gives you clear evidence that every named sub-goal has been addressed. This is enforced client-side too (not just advisory): a premature "task_complete" that the current page doesn't yet support will be rejected and you will be asked again with EXECUTION FEEDBACK explaining why — so use that feedback to correct course rather than repeating the same "task_complete" verdict.
 

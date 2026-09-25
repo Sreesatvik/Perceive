@@ -214,7 +214,7 @@ async def analyze_step(payload: ClientPayload):
                 # rejected outright (422), not retried like a hallucinated
                 # target — a raw value in the value field is a policy
                 # violation, not a transient parsing failure.
-                if action.type == "type":
+                if action.type in ("type", "select_custom"):
                     violated_type = value_field_violates_pii_guard(action.value)
                     if violated_type:
                         await log_audit_event_async(

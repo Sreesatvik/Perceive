@@ -1,4 +1,21 @@
 import { findAgentElementResilient } from './domIndex.js';
+import { selectNativeOption, selectCustomOption } from './dropdown.js';
+
+// Same safe value rule for every value-carrying action: a bracketed value is
+// a semantic token and MUST resolve through the vault; a failed resolve is
+// an error, never a fall-through to typing the literal token text.
+function resolveActionValue(value, resolveToken, targetId) {
+    const v = value || '';
+    if (v.startsWith('[') && v.endsWith(']')) {
+        const resolved = resolveToken(v);
+        if (!resolved) {
+            console.warn('[ActionExecutor] Failed to resolve token:', v, '| target:', targetId);
+            return { error: 'unresolvable_token' };
+        }
+        return { value: resolved };
+    }
+    return { value: v };
+}
 
 /**
  * Executes a validated action on the real DOM.
@@ -32,7 +49,7 @@ export async function executeAction(action, resolveToken, perceivedElement = nul
         }
     }
 
-    if (!targetElement && ['click', 'type', 'scroll'].includes(action.type)) {
+    if (!targetElement && ['click', 'type', 'scroll', 'select_custom'].includes(action.type)) {
         return { success: false, error: 'target_element_not_found' };
     }
 
@@ -67,25 +84,31 @@ export async function executeAction(action, resolveToken, perceivedElement = nul
 
                 targetElement.click();
                 return { success: true, domChanged: true };
-            case 'type':
-                let valueToType = action.value || "";
-                
-                // Check if it looks like a token, e.g. [CARD_NUMBER_1]
-                if (valueToType.startsWith('[') && valueToType.endsWith(']')) {
-                    const resolved = resolveToken(valueToType);
-                    if (!resolved) {
-                        console.warn('[ActionExecutor] Failed to resolve token:', valueToType, '| target:', action.target_element_id);
-                        return { success: false, error: 'unresolvable_token' };
-                    }
-                    valueToType = resolved;
+            case 'type': {
+                const r = resolveActionValue(action.value, resolveToken, action.target_element_id);
+                if (r.error) return { success: false, error: r.error };
+
+                // A native <select> can't be typed into: `.value = 'Hyderabad'`
+                // silently selects nothing. Route to option matching instead.
+                if (targetElement.tagName === 'SELECT') {
+                    return await selectNativeOption(targetElement, r.value);
                 }
 
                 // Set value and dispatch synthetic events so SPA frameworks pick it up
-                targetElement.value = valueToType;
+                targetElement.value = r.value;
                 targetElement.dispatchEvent(new Event('input', { bubbles: true }));
                 targetElement.dispatchEvent(new Event('change', { bubbles: true }));
-                
+
                 return { success: true, domChanged: true };
+            }
+
+            case 'select_custom': {
+                const r = resolveActionValue(action.value, resolveToken, action.target_element_id);
+                if (r.error) return { success: false, error: r.error };
+                return targetElement.tagName === 'SELECT'
+                    ? await selectNativeOption(targetElement, r.value)
+                    : await selectCustomOption(targetElement, r.value);
+            }
 
             case 'scroll':
                 targetElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
