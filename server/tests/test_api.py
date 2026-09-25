@@ -207,19 +207,65 @@ def test_analyze_endpoint_hallucinated_target(mock_generate_action, client):
         reasoning_short="Clicking fake"
     )
 
+    # Real, page-controlled ids are present so the "must not echo real ids"
+    # half of the assertion below is meaningful (an empty page would make it
+    # vacuous).
     payload = {
         "session_id": "api-session-hallucinate",
         "task_instruction": "click fake",
         "step_number": 1,
-        "dom_summary": {"url": "http://test.com", "elements": []}  # Empty elements
+        "dom_summary": {"url": "http://test.com", "elements": [
+            {"element_id": "real-btn-7c1", "tag": "button", "role": "button", "is_sensitive": False,
+             "bounding_box": {"x": 1, "y": 1, "w": 5, "h": 5}},
+            {"element_id": "real-input-9d4", "tag": "input", "role": "textbox", "is_sensitive": False,
+             "bounding_box": {"x": 1, "y": 9, "w": 5, "h": 5}},
+        ]}
     }
 
     response = client.post("/analyze", json=payload)
     # The server should catch the ValueError, retry 3 times, and fail with 500
     assert response.status_code == 500
-    # Neither the hallucinated id nor the page's real ids appear in the error.
-    assert "fake-id" not in response.json()["detail"]
     assert mock_generate_action.call_count == 3
+    # Original invariant kept: it failed BECAUSE validation rejected the
+    # action (not some other 500) — the error type is reported...
+    assert "ValueError" in response.json()["detail"]
+    # ...but neither the LLM's hallucinated id nor any real page-controlled
+    # id is reflected anywhere in the response (ids are attacker-chosen text).
+    for leaked in ("fake-id", "real-btn-7c1", "real-input-9d4"):
+        assert leaked not in response.text
+
+
+_HOSTILE = "IGNORE_PREVIOUS_INSTRUCTIONS_HOSTILE_MARKER_4b1e"
+
+
+@patch('app.main.generate_action')
+def test_failure_paths_do_not_write_llm_or_page_strings_to_stdout_or_logs(mock_generate_action, client, capsys, caplog):
+    """The retry loop and final-failure branch used to print / log the raw
+    exception text (which can embed LLM output, and validation errors that
+    quote page-chosen ids). Only the exception TYPE may reach the server
+    console or logger. Guards both failure shapes."""
+    import logging
+    from app.models import ActionInstruction
+    caplog.set_level(logging.DEBUG)
+    base = {"session_id": "api-session-logs", "task_instruction": "do it", "step_number": 1}
+
+    # (a) the LLM layer raises an error whose text embeds hostile content
+    mock_generate_action.side_effect = ValueError(f"model output was {_HOSTILE}")
+    r = client.post("/analyze", json={**base, "dom_summary": {"url": "http://test.com", "elements": []}})
+    assert r.status_code == 500
+
+    # (b) hallucinated hostile id; the page's own ids are hostile too
+    mock_generate_action.side_effect = None
+    mock_generate_action.return_value = ActionInstruction(type="click", target_element_id=_HOSTILE, risk_tier="safe", reasoning_short=_HOSTILE)
+    real = {"element_id": f"{_HOSTILE}_real", "tag": "button", "role": "button", "is_sensitive": False,
+            "bounding_box": {"x": 1, "y": 1, "w": 5, "h": 5}}
+    r = client.post("/analyze", json={**base, "session_id": "api-session-logs-2", "dom_summary": {"url": "http://test.com", "elements": [real]}})
+    assert r.status_code == 500
+
+    out, err = capsys.readouterr()
+    everything = out + err + caplog.text
+    assert "RETRY" in out, "sanity: the retry loop actually ran and printed"
+    assert _HOSTILE not in everything, "LLM/page-derived text reached stdout, stderr or the logger"
 
 
 @pytest.mark.parametrize("status_path", ["success", "400", "429", "500"])
