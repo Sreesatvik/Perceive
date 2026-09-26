@@ -2,6 +2,7 @@
 // exactly like the orchestrator drives it, with the REAL recorder, replayer,
 // descriptor resolver, store, background message handler and executeAction.
 // Only the vault lookup and the server's verdicts are simulated.
+import { pathHmac } from '../src/macro/postcondition.js';
 import assert from 'assert';
 import { JSDOM } from 'jsdom';
 import { createMacroSession } from '../src/macro/session.js';
@@ -388,7 +389,7 @@ await t('RESUME across navigation (record): the login click navigates, the fresh
   assert.strictEqual(out.outcome, 'saved');
   const m = (await p.store.lookup('https://example.com', s2.session.fingerprint)).macro;
   assert.deepStrictEqual(m.steps.map((x) => x.type), ['type', 'type', 'type', 'click']);
-  assert.deepStrictEqual(m.steps[3].post[0], { kind: 'pathname_is', pathname: '/home' });
+  assert.deepStrictEqual(m.steps[3].post[0], { kind: 'pathname_is', pathname_hmac: await pathHmac(await p.store.getKey(), '/home') });
 });
 
 await t('RESUME across navigation (replay): the click\'s postcondition is verified on the new page, then the LLM finishes', async () => {

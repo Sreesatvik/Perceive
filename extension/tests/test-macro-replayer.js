@@ -1,5 +1,6 @@
 // Replay state machine, driven the way the orchestrator drives it, using the
 // REAL recorder, descriptor resolver and the REAL executeAction.
+import { pathHmac } from '../src/macro/postcondition.js';
 import assert from 'assert';
 import { JSDOM } from 'jsdom';
 import { createRecorder } from '../src/macro/recorder.js';
@@ -300,11 +301,12 @@ await t('restore is defensive: garbage / out-of-range state is ignored', async (
   }
 });
 
+const LOGIN_H = await pathHmac(KEY, '/login');
 await t('wait and scroll steps: proposal carries the (bounded) value/target; no page-state verification is invented', async () => {
   const d = MACRO.steps[0].target;
   const macro = wrap([
-    { i: 0, type: 'scroll', precondition: { pathname: '/login' }, target: d, value_source: null, post: [] },
-    { i: 1, type: 'wait', precondition: { pathname: '/login' }, target: null, value_source: { kind: 'literal_ms', ms: 250 }, post: [] },
+    { i: 0, type: 'scroll', precondition: { pathname_hmac: LOGIN_H }, target: d, value_source: null, post: [] },
+    { i: 1, type: 'wait', precondition: { pathname_hmac: LOGIN_H }, target: null, value_source: { kind: 'literal_ms', ms: 250 }, post: [] },
   ]);
   assert.deepStrictEqual(validateMacro(macro), { ok: true });
   const e = env();

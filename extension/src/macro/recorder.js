@@ -15,7 +15,7 @@
 //                     finishes the task on replay.
 
 import { describeElement } from './descriptor.js';
-import { pageSignature, targetState, derivePostconditions, pathnameTemplate } from './postcondition.js';
+import { pageSignature, targetState, derivePostconditions } from './postcondition.js';
 import { findSpan } from './fingerprint.js';
 import { validateCandidateBody, STEP_TYPES, TOKEN_SLOT_TYPES, LIMITS } from './schema.js';
 import { detectPII } from '../../dev2/pii-patterns.js';
@@ -89,7 +89,8 @@ export function createRecorder({ keyHex, origin, taskFp, task, restore = null })
   if (restore && typeof restore === 'object') {                       // navigation resume
     if (Array.isArray(restore.steps)) steps.push(...restore.steps.slice(0, LIMITS.MAX_STEPS));
     if (Array.isArray(restore.display)) display.push(...restore.display.filter((d) => typeof d === 'string').slice(0, LIMITS.MAX_STEPS).map((d) => d.slice(0, 80)));
-    tainted = typeof restore.tainted === 'string' ? restore.tainted : null;
+    if (restore.origin !== origin) tainted = 'cross_origin';
+    else tainted = typeof restore.tainted === 'string' ? restore.tainted : null;
     truncated = typeof restore.truncated === 'string' ? restore.truncated : null;
     if (restore.pending && typeof restore.pending === 'object') {
       const p = restore.pending;
@@ -115,6 +116,7 @@ export function createRecorder({ keyHex, origin, taskFp, task, restore = null })
     async beginStep({ action, summary, el, doc, win }) {
       pending = null;
       if (stopped()) return;
+      if (win.location.origin !== origin) return api.taint('cross_origin');
       if (steps.length >= LIMITS.MAX_STEPS) return api.truncate('max_steps');
       if (!STEP_TYPES.includes(action.type)) return api.taint('unsupported_action');
 
@@ -131,7 +133,7 @@ export function createRecorder({ keyHex, origin, taskFp, task, restore = null })
       pending = {
         type: action.type, target, valueSource, before,
         tBefore: el ? targetState(el, win) : { connected: false, visible: false, expanded: null },
-        precondition: { pathname: pathnameTemplate(win.location.pathname) },
+        precondition: { pathname_hmac: before.pathname },
         line: displayLine(action, summary, task, valueSource),
       };
     },
@@ -141,6 +143,7 @@ export function createRecorder({ keyHex, origin, taskFp, task, restore = null })
       const p = pending;
       pending = null;
       if (!p || stopped()) return;
+      if (win.location.origin !== origin) return api.taint('cross_origin');
       const after = await pageSignature(doc, win, keyHex);
       const tAfter = el ? targetState(el, win) : { connected: false, visible: false, expanded: null };
       const post = derivePostconditions(
@@ -169,7 +172,7 @@ export function createRecorder({ keyHex, origin, taskFp, task, restore = null })
     /** Serializable state for surviving a page navigation (extension-internal, in memory only). */
     serialize() {
       return {
-        steps, display, tainted, truncated,
+        origin, steps, display, tainted, truncated,
         pending: pending ? { ...pending, before: { pathname: pending.before.pathname, items: [...pending.before.items] } } : null,
       };
     },

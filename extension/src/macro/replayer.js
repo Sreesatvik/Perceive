@@ -16,7 +16,7 @@
 
 import { resolveDescriptor } from './descriptor.js';
 import { spanValue } from './fingerprint.js';
-import { pathnameTemplate, waitForPostconditions } from './postcondition.js';
+import { pathHmac, pageSignature, waitForPostconditions } from './postcondition.js';
 
 /** Reason codes (also the audit vocabulary). */
 export const ABORT = Object.freeze({
@@ -82,7 +82,7 @@ export function createReplay({ macro, task, keyHex, restore = null }) {
       current = null;
 
       if (win.location.origin !== macro.origin) return abort(ABORT.ORIGIN);                    // origin comes from the browser, never from page content
-      if (pathnameTemplate(win.location.pathname) !== step.precondition.pathname) return abort(ABORT.PRECONDITION);
+      if ((await pathHmac(keyHex, win.location.pathname)) !== step.precondition.pathname_hmac) return abort(ABORT.PRECONDITION);
 
       const val = valueFor(step);
       if (!val.ok) return abort(step.value_source && step.value_source.kind === 'token_slot' ? ABORT.TOKEN : ABORT.VALUE);
@@ -101,7 +101,13 @@ export function createReplay({ macro, task, keyHex, restore = null }) {
       const proposed = { type: step.type };
       if (targetId !== null) proposed.target_element_id = targetId;
       if (step.type === 'type' || step.type === 'select_custom' || step.type === 'wait') proposed.value = val.value;
-      current = { i: step.i, step, targetEl, value: val.value, token: val.token, sensitive: val.sensitive };
+      // Transition postconditions (appeared/gone/expanded) only count if they were NOT already true before the step.
+      let before = null;
+      if (step.post.some((p) => p.kind === 'element_appeared' || p.kind === 'element_gone' || p.kind === 'expanded_state')) {
+        const sig = await pageSignature(win.document, win, keyHex);
+        before = { keys: new Set(sig.items.keys()), expanded: targetEl ? targetEl.getAttribute('aria-expanded') === 'true' ? true : targetEl.getAttribute('aria-expanded') === 'false' ? false : null : null };
+      }
+      current = { i: step.i, step, targetEl, value: val.value, token: val.token, sensitive: val.sensitive, before };
       return { ok: true, proposed_action: proposed, replay: { macro_id: macro.macro_id, step_index: step.i, total_steps: macro.steps.length } };
     },
 
@@ -126,7 +132,7 @@ export function createReplay({ macro, task, keyHex, restore = null }) {
       const { step } = current;
       if (step.type === 'scroll' || step.type === 'wait') { pendingVerify = null; return { ok: true }; }    // no page state to verify
       const expectedValue = current.token ? resolveToken(current.token) : current.value;
-      const res = await waitForPostconditions(step.post, { doc, win, keyHex, targetEl: current.targetEl, expectedValue, expectedIsSensitive: current.sensitive }, waitOpts);
+      const res = await waitForPostconditions(step.post, { doc, win, keyHex, targetEl: current.targetEl, expectedValue, expectedIsSensitive: current.sensitive, before: current.before }, waitOpts);
       if (!res.ok) return abort(ABORT.POST, 'postcondition');
       pendingVerify = null;
       return { ok: true };

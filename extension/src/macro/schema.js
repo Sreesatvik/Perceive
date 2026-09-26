@@ -3,10 +3,12 @@
 //
 // Design rules enforced here (not just documented):
 //   * closed schema — unknown keys anywhere are rejected;
-//   * no field can carry raw text of any kind: names/labels/tasks are keyed
-//     hashes (64 hex chars), values are references (token slot / task word
-//     span / bounded number);
-//   * bounded: steps, sizes, string lengths, ordinals;
+//   * NO PAGE-DERIVED PLAIN TEXT: labels, ids, `name` attributes, form context,
+//     URL paths and the task itself are stored ONLY as keyed hashes (64 hex
+//     chars); the only plain strings are members of fixed allow-lists (HTML
+//     tags, ARIA roles, input types, sensitivity types) plus the origin;
+//   * values are references (token slot / task word span / bounded number);
+//   * bounded: steps, sizes, ordinals;
 //   * origin-scoped and integrity-checked (see canonicalJson / macroBody).
 
 export const SCHEMA_VERSION = 1;
@@ -19,7 +21,6 @@ export const LIMITS = Object.freeze({
   MAX_ORIGINS: 50,
   MAX_WORD_INDEX: 500,
   MAX_WAIT_MS: 5000,
-  MAX_PATHNAME: 200,
   UNUSED_TTL_MS: 90 * 24 * 60 * 60 * 1000,
   QUARANTINE_AFTER_FAILURES: 3,
 });
@@ -30,20 +31,31 @@ export const SENSITIVITY_TYPES = Object.freeze(['PASSWORD', 'CARD_NUMBER', 'AADH
 export const TOKEN_SLOT_TYPES = SENSITIVITY_TYPES.filter((t) => t !== 'UNKNOWN');
 export const POST_KINDS = Object.freeze(['field_filled', 'select_shows', 'pathname_is', 'element_appeared', 'element_gone', 'expanded_state']);
 
+// Fixed vocabularies. A page can put arbitrary text in `role`, `type` or a custom
+// tag name, so anything outside these sets is never persisted (and such an
+// element simply cannot be recorded).
+export const ARIA_ROLES = new Set(('alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox '
+  + 'complementary contentinfo definition deletion dialog directory document emphasis feed figure form generic grid gridcell group heading img '
+  + 'insertion link list listbox listitem log main marquee math meter menu menubar menuitem menuitemcheckbox menuitemradio navigation none note '
+  + 'option paragraph presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton '
+  + 'status strong subscript superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem').split(' '));
+export const HTML_TAGS = new Set(('a article aside button details dialog div fieldset footer form h1 h2 h3 h4 h5 h6 header img input label li main nav ol option p '
+  + 'section select span summary table td textarea th tr ul').split(' '));
+export const INPUT_TYPES = new Set(('button checkbox color date datetime-local email file hidden image month number password radio range reset search submit tel '
+  + 'text time url week').split(' '));
+
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ORIGIN = /^https?:\/\/[a-z0-9.-]+(?::\d{1,5})?$/;
-const IDENT = /^[A-Za-z0-9_:.\-]{1,80}$/;
-const TAG = /^[a-z][a-z0-9-]{0,19}$/;
-const ROLE = /^[a-z][a-z-]{0,29}$/;
-const PATH = /^\/[A-Za-z0-9._~:/%@+\-]*$/;
 
 export const isValidOrigin = (o) => typeof o === 'string' && o.length <= 200 && ORIGIN.test(o);
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isInt = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
 const isStr = (v, re) => typeof v === 'string' && re.test(v);
+const inSet = (set) => (v) => typeof v === 'string' && set.has(v);
 const nullable = (v, ok) => v === null || ok(v);
+const isHash = (v) => isStr(v, HEX64);
 
 function exactKeys(obj, allowed, path, errs) {
   if (!isObj(obj)) { errs.push(`${path}: not an object`); return false; }
@@ -53,24 +65,24 @@ function exactKeys(obj, allowed, path, errs) {
 }
 
 function checkDescriptor(d, path, errs) {
-  if (!exactKeys(d, ['tag', 'role', 'input_type', 'name_attr', 'stable_id', 'name_hmac', 'ctx', 'sensitivity'], path, errs)) return;
-  if (!isStr(d.tag, TAG)) errs.push(`${path}.tag`);
-  if (!isStr(d.role, ROLE)) errs.push(`${path}.role`);
-  if (!nullable(d.input_type, (v) => isStr(v, TAG))) errs.push(`${path}.input_type`);
-  if (!nullable(d.name_attr, (v) => isStr(v, IDENT))) errs.push(`${path}.name_attr`);
-  if (!nullable(d.stable_id, (v) => isStr(v, IDENT))) errs.push(`${path}.stable_id`);
-  if (!nullable(d.name_hmac, (v) => isStr(v, HEX64))) errs.push(`${path}.name_hmac`);
+  if (!exactKeys(d, ['tag', 'role', 'input_type', 'name_attr_hmac', 'stable_id_hmac', 'name_hmac', 'ctx', 'sensitivity'], path, errs)) return;
+  if (!inSet(HTML_TAGS)(d.tag)) errs.push(`${path}.tag`);
+  if (!inSet(ARIA_ROLES)(d.role)) errs.push(`${path}.role`);
+  if (!nullable(d.input_type, inSet(INPUT_TYPES))) errs.push(`${path}.input_type`);
+  if (!nullable(d.name_attr_hmac, isHash)) errs.push(`${path}.name_attr_hmac`);
+  if (!nullable(d.stable_id_hmac, isHash)) errs.push(`${path}.stable_id_hmac`);
+  if (!nullable(d.name_hmac, isHash)) errs.push(`${path}.name_hmac`);
   if (exactKeys(d.ctx, ['form_hmac', 'landmark_role', 'landmark_hmac'], `${path}.ctx`, errs)) {
-    if (!nullable(d.ctx.form_hmac, (v) => isStr(v, HEX64))) errs.push(`${path}.ctx.form_hmac`);
-    if (!nullable(d.ctx.landmark_role, (v) => isStr(v, ROLE))) errs.push(`${path}.ctx.landmark_role`);
-    if (!nullable(d.ctx.landmark_hmac, (v) => isStr(v, HEX64))) errs.push(`${path}.ctx.landmark_hmac`);
+    if (!nullable(d.ctx.form_hmac, isHash)) errs.push(`${path}.ctx.form_hmac`);
+    if (!nullable(d.ctx.landmark_role, inSet(ARIA_ROLES))) errs.push(`${path}.ctx.landmark_role`);
+    if (!nullable(d.ctx.landmark_hmac, isHash)) errs.push(`${path}.ctx.landmark_hmac`);
   }
   if (exactKeys(d.sensitivity, ['is_sensitive', 'type'], `${path}.sensitivity`, errs)) {
     if (typeof d.sensitivity.is_sensitive !== 'boolean') errs.push(`${path}.sensitivity.is_sensitive`);
-    if (!nullable(d.sensitivity.type, (v) => SENSITIVITY_TYPES.includes(v))) errs.push(`${path}.sensitivity.type`);
+    if (!nullable(d.sensitivity.type, inSet(new Set(SENSITIVITY_TYPES)))) errs.push(`${path}.sensitivity.type`);
   }
   // An element needs >= 2 independent anchors to be re-found safely (see macro/descriptor.js).
-  const anchors = [d.name_hmac, d.name_attr, d.stable_id, d.ctx && d.ctx.form_hmac, d.ctx && d.ctx.landmark_hmac].filter((v) => v !== null && v !== undefined).length;
+  const anchors = [d.name_hmac, d.name_attr_hmac, d.stable_id_hmac, d.ctx && d.ctx.form_hmac, d.ctx && d.ctx.landmark_hmac].filter((v) => v !== null && v !== undefined).length;
   if (anchors < 2) errs.push(`${path}: weak identity (needs >= 2 anchors)`);
 }
 
@@ -98,15 +110,15 @@ function checkPost(p, path, errs) {
     case 'select_shows':
       exactKeys(p, ['kind'], path, errs); break;
     case 'pathname_is':
-      exactKeys(p, ['kind', 'pathname'], path, errs);
-      if (!isStr(p.pathname, PATH) || p.pathname.length > LIMITS.MAX_PATHNAME) errs.push(`${path}.pathname`);
+      exactKeys(p, ['kind', 'pathname_hmac'], path, errs);
+      if (!isHash(p.pathname_hmac)) errs.push(`${path}.pathname_hmac`);
       break;
     case 'element_appeared':
     case 'element_gone':
       exactKeys(p, ['kind', 'role', 'tag', 'name_hmac'], path, errs);
-      if (!isStr(p.role, ROLE)) errs.push(`${path}.role`);
-      if (!isStr(p.tag, TAG)) errs.push(`${path}.tag`);
-      if (!isStr(p.name_hmac, HEX64)) errs.push(`${path}.name_hmac`);
+      if (!inSet(ARIA_ROLES)(p.role)) errs.push(`${path}.role`);
+      if (!inSet(HTML_TAGS)(p.tag)) errs.push(`${path}.tag`);
+      if (!isHash(p.name_hmac)) errs.push(`${path}.name_hmac`);
       break;
     case 'expanded_state':
       exactKeys(p, ['kind', 'expanded'], path, errs);
@@ -121,8 +133,7 @@ function checkStep(s, idx, errs) {
   if (!exactKeys(s, ['i', 'type', 'precondition', 'target', 'value_source', 'post'], path, errs)) return;
   if (s.i !== idx) errs.push(`${path}.i`);
   if (!STEP_TYPES.includes(s.type)) errs.push(`${path}.type`);
-  if (exactKeys(s.precondition, ['pathname'], `${path}.precondition`, errs)
-      && (!isStr(s.precondition.pathname, PATH) || s.precondition.pathname.length > LIMITS.MAX_PATHNAME)) errs.push(`${path}.precondition.pathname`);
+  if (exactKeys(s.precondition, ['pathname_hmac'], `${path}.precondition`, errs) && !isHash(s.precondition.pathname_hmac)) errs.push(`${path}.precondition.pathname_hmac`);
 
   const needsTarget = s.type !== 'wait';
   if (needsTarget) checkDescriptor(s.target, `${path}.target`, errs);
@@ -171,12 +182,12 @@ export function validateMacro(m) {
     return { ok: false, reason: 'invalid', errors: errs.slice(0, 20) };
   }
   if (!isStr(m.macro_id, UUID)) errs.push('macro_id');
-  if (!isStr(m.origin, ORIGIN) || m.origin.length > 200) errs.push('origin');
-  if (!isStr(m.task_fp, HEX64)) errs.push('task_fp');
+  if (!isValidOrigin(m.origin)) errs.push('origin');
+  if (!isHash(m.task_fp)) errs.push('task_fp');
   if (!isInt(m.created_at, 0, 8.64e15)) errs.push('created_at');
   if (!nullable(m.last_used_at, (v) => isInt(v, 0, 8.64e15))) errs.push('last_used_at');
   if (!STATUSES.includes(m.status)) errs.push('status');
-  if (!isStr(m.integrity, HEX64)) errs.push('integrity');
+  if (!isHash(m.integrity)) errs.push('integrity');
   if (exactKeys(m.stats, ['replays', 'successes', 'consecutive_failures'], 'stats', errs)) {
     for (const k of ['replays', 'successes', 'consecutive_failures']) if (!isInt(m.stats[k], 0, 1e9)) errs.push(`stats.${k}`);
   }

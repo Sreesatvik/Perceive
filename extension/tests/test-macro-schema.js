@@ -12,10 +12,10 @@ async function t(name, fn) {
 }
 
 const H = 'a'.repeat(64);
-const desc = (o = {}) => ({ tag: 'input', role: 'textbox', input_type: 'text', name_attr: 'user', stable_id: null, name_hmac: H,
+const desc = (o = {}) => ({ tag: 'input', role: 'textbox', input_type: 'text', name_attr_hmac: H, stable_id_hmac: null, name_hmac: H,
   ctx: { form_hmac: H, landmark_role: 'form', landmark_hmac: H }, sensitivity: { is_sensitive: false, type: null }, ...o });
-const stepType = (i = 0, o = {}) => ({ i, type: 'type', precondition: { pathname: '/login' }, target: desc(), value_source: { kind: 'token_slot', type: 'NAME', ordinal: 1 }, post: [{ kind: 'field_filled' }], ...o });
-const stepClick = (i = 1, o = {}) => ({ i, type: 'click', precondition: { pathname: '/login' }, target: desc({ tag: 'button', role: 'button', input_type: 'submit', name_attr: null }), value_source: null, post: [{ kind: 'pathname_is', pathname: '/home' }], ...o });
+const stepType = (i = 0, o = {}) => ({ i, type: 'type', precondition: { pathname_hmac: H }, target: desc(), value_source: { kind: 'token_slot', type: 'NAME', ordinal: 1 }, post: [{ kind: 'field_filled' }], ...o });
+const stepClick = (i = 1, o = {}) => ({ i, type: 'click', precondition: { pathname_hmac: H }, target: desc({ tag: 'button', role: 'button', input_type: 'submit', name_attr_hmac: null }), value_source: null, post: [{ kind: 'pathname_is', pathname_hmac: H }], ...o });
 const macro = (o = {}) => ({ macro_id: '123e4567-e89b-42d3-a456-426614174000', schema_version: 1, origin: 'https://example.com', task_fp: H,
   created_at: 1790000000000, last_used_at: null, status: 'active', stats: { replays: 0, successes: 0, consecutive_failures: 0 },
   steps: [stepType(0), stepClick(1)], integrity: H, ...o });
@@ -50,7 +50,7 @@ await t('there is no field that can hold raw text: free-text in hash/id/value fi
   bad(macro({ task_fp: 'search for my password hunter2' }), /task_fp/);
   bad(macro({ steps: [stepType(0, { value_source: { kind: 'literal', value: 'hunter2' } }), stepClick(1)] }), /value_source/);
   bad(macro({ steps: [stepType(0, { value_source: { kind: 'token_slot', type: 'NAME', ordinal: 1, value: 'x' } }), stepClick(1)] }), /unknown key/);
-  bad(macro({ steps: [stepType(0, { target: desc({ stable_id: 'jane doe@x.com' }) }), stepClick(1)] }), /stable_id/);
+  bad(macro({ steps: [stepType(0, { target: desc({ stable_id_hmac: 'jane doe@x.com' }) }), stepClick(1)] }), /stable_id_hmac/);
 });
 
 await t('bounds: step count, ordinals, spans, wait ms, pathname length, macro size', async () => {
@@ -58,12 +58,12 @@ await t('bounds: step count, ordinals, spans, wait ms, pathname length, macro si
   bad(macro({ steps: Array.from({ length: LIMITS.MAX_STEPS + 1 }, (_, i) => stepClick(i)) }), /steps: count/);
   bad(macro({ steps: [stepType(0, { value_source: { kind: 'token_slot', type: 'NAME', ordinal: 10 } }), stepClick(1)] }), /ordinal/);
   bad(macro({ steps: [stepType(0, { value_source: { kind: 'task_span', w0: 3, w1: 3 } }), stepClick(1)] }), /span/);
-  bad(macro({ steps: [{ i: 0, type: 'wait', precondition: { pathname: '/' }, target: null, value_source: { kind: 'literal_ms', ms: 999999 }, post: [] }] }), /ms/);
-  bad(macro({ steps: [stepType(0, { precondition: { pathname: '/' + 'a'.repeat(300) } }), stepClick(1)] }), /pathname/);
+  bad(macro({ steps: [{ i: 0, type: 'wait', precondition: { pathname_hmac: H }, target: null, value_source: { kind: 'literal_ms', ms: 999999 }, post: [] }] }), /ms/);
+  bad(macro({ steps: [stepType(0, { precondition: { pathname_hmac: '/login' } }), stepClick(1)] }), /pathname_hmac/);   // a plain path can never be stored
   const big = Array.from({ length: LIMITS.MAX_STEPS }, (_, i) => stepClick(i, {
-    target: desc({ stable_id: 'x'.repeat(80), name_attr: 'y'.repeat(80) }),
-    post: [{ kind: 'pathname_is', pathname: '/' + 'p'.repeat(190) }, { kind: 'pathname_is', pathname: '/' + 'q'.repeat(190) }, { kind: 'pathname_is', pathname: '/' + 'r'.repeat(190) }],
-    precondition: { pathname: '/' + 's'.repeat(190) },
+    target: desc({ stable_id_hmac: H, name_attr_hmac: H }),
+    post: [{ kind: 'pathname_is', pathname_hmac: H }, { kind: 'element_appeared', role: 'heading', tag: 'h1', name_hmac: H }, { kind: 'element_gone', role: 'dialog', tag: 'div', name_hmac: H }],
+    precondition: { pathname_hmac: H },
   }));
   // The largest LEGAL macro (every per-field bound maxed) stays under the size backstop...
   assert.strictEqual(validateMacro(macro({ steps: big })).ok, true);
@@ -85,23 +85,23 @@ await t('field types and enums: origin, uuid, status, sensitivity, step type', a
 
 await t('step index must be its position; wait has no target; value_source only where allowed', async () => {
   bad(macro({ steps: [stepClick(3)] }), /\.i/);
-  bad(macro({ steps: [{ i: 0, type: 'wait', precondition: { pathname: '/' }, target: desc(), value_source: { kind: 'literal_ms', ms: 100 }, post: [] }] }), /target/);
+  bad(macro({ steps: [{ i: 0, type: 'wait', precondition: { pathname_hmac: H }, target: desc(), value_source: { kind: 'literal_ms', ms: 100 }, post: [] }] }), /target/);
   bad(macro({ steps: [stepClick(0, { value_source: { kind: 'literal_ms', ms: 5 } })] }), /value_source/);
   bad(macro({ steps: [stepType(0, { value_source: { kind: 'literal_ms', ms: 5 } }), stepClick(1)] }), /not allowed/);
 });
 
 await t('state-changing steps need a real postcondition; type steps need a field-level one', async () => {
   bad(macro({ steps: [stepClick(0, { post: [] })] }), /needs a postcondition/);
-  bad(macro({ steps: [stepType(0, { post: [{ kind: 'pathname_is', pathname: '/x' }] })] }), /field_filled/);
-  bad(macro({ steps: [{ i: 0, type: 'select_custom', precondition: { pathname: '/' }, target: desc({ tag: 'button', role: 'button' }), value_source: { kind: 'task_span', w0: 1, w1: 2 }, post: [{ kind: 'field_filled' }] }] }), /select_shows/);
-  assert.strictEqual(validateMacro(macro({ steps: [{ i: 0, type: 'scroll', precondition: { pathname: '/' }, target: desc(), value_source: null, post: [] }] })).ok, true);
+  bad(macro({ steps: [stepType(0, { post: [{ kind: 'pathname_is', pathname_hmac: H }] })] }), /field_filled/);
+  bad(macro({ steps: [{ i: 0, type: 'select_custom', precondition: { pathname_hmac: H }, target: desc({ tag: 'button', role: 'button' }), value_source: { kind: 'task_span', w0: 1, w1: 2 }, post: [{ kind: 'field_filled' }] }] }), /select_shows/);
+  assert.strictEqual(validateMacro(macro({ steps: [{ i: 0, type: 'scroll', precondition: { pathname_hmac: H }, target: desc(), value_source: null, post: [] }] })).ok, true);
 });
 
 await t('an element with fewer than 2 independent anchors can never be a target', async () => {
   const noCtx = { form_hmac: null, landmark_role: null, landmark_hmac: null };
-  bad(macro({ steps: [stepClick(0, { target: desc({ name_hmac: null, name_attr: null, stable_id: null, ctx: noCtx }) })] }), /weak identity/);
-  bad(macro({ steps: [stepClick(0, { target: desc({ name_hmac: H, name_attr: null, stable_id: null, ctx: noCtx }) })] }), /weak identity/);   // one anchor only
-  assert.strictEqual(validateMacro(macro({ steps: [stepClick(0, { target: desc({ name_hmac: H, name_attr: 'go', stable_id: null, ctx: noCtx }) })] })).ok, true);
+  bad(macro({ steps: [stepClick(0, { target: desc({ name_hmac: null, name_attr_hmac: null, stable_id_hmac: null, ctx: noCtx }) })] }), /weak identity/);
+  bad(macro({ steps: [stepClick(0, { target: desc({ name_hmac: H, name_attr_hmac: null, stable_id_hmac: null, ctx: noCtx }) })] }), /weak identity/);   // one anchor only
+  assert.strictEqual(validateMacro(macro({ steps: [stepClick(0, { target: desc({ name_hmac: H, name_attr_hmac: H, stable_id_hmac: null, ctx: noCtx }) })] })).ok, true);
 });
 
 await t('non-JSON-safe / hostile objects never throw', async () => {
@@ -124,7 +124,7 @@ await t('canonicalJson is key-order independent; macroBody excludes mutable fiel
   const b1 = canonicalJson(macroBody(m));
   m.stats.replays = 9; m.last_used_at = 5; m.status = 'quarantined';
   assert.strictEqual(canonicalJson(macroBody(m)), b1);
-  m.steps[0].precondition.pathname = '/other';
+  m.steps[0].precondition.pathname_hmac = 'b'.repeat(64);
   assert.notStrictEqual(canonicalJson(macroBody(m)), b1, 'core changes must change the integrity input');
 });
 

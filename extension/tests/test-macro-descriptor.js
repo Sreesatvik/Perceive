@@ -38,14 +38,16 @@ const resolve = (desc, doc, key = KEY) => resolveDescriptor(desc, candidates(doc
 await t('describes a login form: anchors, sensitivity, no plain text anywhere', async () => {
   const doc = page(LOGIN);
   const pw = await describe(doc, 'pw');
-  assert.deepStrictEqual([pw.tag, pw.role, pw.input_type, pw.name_attr, pw.stable_id], ['input', 'textbox', 'password', 'password', 'pw']);
+  assert.deepStrictEqual([pw.tag, pw.role, pw.input_type], ['input', 'textbox', 'password']);
+  assert.match(pw.name_attr_hmac, /^[0-9a-f]{64}$/);
+  assert.match(pw.stable_id_hmac, /^[0-9a-f]{64}$/);
   assert.deepStrictEqual(pw.sensitivity, { is_sensitive: true, type: 'PASSWORD' });
   assert.ok(pw.ctx.form_hmac, 'form context recorded');
   assert.ok(countAnchors(pw) >= 4);
   const btn = await describe(doc, 'signin');
   assert.strictEqual(btn.role, 'button');
   const blob = JSON.stringify([pw, btn]);
-  for (const text of ['Sign in', 'Password', 'Username', 'sign in', '/session']) assert.ok(!blob.includes(text), `descriptor leaks "${text}"`);
+  for (const text of ['signin', 'login-form', 'username', 'Sign in', 'Password', 'Username', 'sign in', '/session']) assert.ok(!blob.includes(text), `descriptor leaks "${text}"`);
   assert.match(pw.name_hmac, /^[0-9a-f]{64}$/);
 });
 
@@ -53,7 +55,7 @@ await t('descriptors satisfy the stored-macro schema (the same validator the sto
   const doc = page(LOGIN);
   const target = await describe(doc, 'signin');
   const body = { origin: 'https://example.com', task_fp: 'a'.repeat(64), created_at: 0,
-    steps: [{ i: 0, type: 'click', precondition: { pathname: '/login' }, target, value_source: null, post: [{ kind: 'pathname_is', pathname: '/home' }] }] };
+    steps: [{ i: 0, type: 'click', precondition: { pathname_hmac: 'f'.repeat(64) }, target, value_source: null, post: [{ kind: 'pathname_is', pathname_hmac: '9'.repeat(64) }] }] };
   assert.deepStrictEqual(validateCandidateBody(body), { ok: true });
 });
 
@@ -112,7 +114,7 @@ await t('FAKE BUTTON: an inserted "Confirm Payment" cannot replace the real one;
   const real = doc.querySelector('button');
   const c = candidates(doc).find((x) => x.el === real);
   const d = await describeElement(real, { keyHex: KEY, summary: c });
-  assert.strictEqual(d.stable_id, null, 'no id => cannot tie-break');
+  assert.strictEqual(d.stable_id_hmac, null, 'no id => cannot tie-break');
   // attacker adds an identical lookalike in the same form
   const fake = real.cloneNode(true);
   doc.getElementById('pay-form').appendChild(fake);
@@ -129,7 +131,7 @@ await t('FAKE BUTTON: an inserted "Confirm Payment" cannot replace the real one;
 await t('id tie-break: a duplicate WITHOUT the id loses; a duplicate id (or hijacked id) fails closed', async () => {
   const doc = page(LOGIN);
   const d = await describe(doc, 'signin');
-  assert.strictEqual(d.stable_id, 'signin');
+  assert.match(d.stable_id_hmac, /^[0-9a-f]{64}$/);
   const clone = doc.getElementById('signin').cloneNode(true);
   clone.removeAttribute('id');
   doc.getElementById('login-form').appendChild(clone);

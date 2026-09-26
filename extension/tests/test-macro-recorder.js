@@ -7,6 +7,7 @@ import { canonicalizeTask } from '../src/macro/fingerprint.js';
 import { validateCandidateBody, LIMITS } from '../src/macro/schema.js';
 import { classifyElement } from '../../dev2/dom-heuristics.js';
 import { randomKeyHex } from '../src/macro/hmac.js';
+import { pathHmac } from '../src/macro/postcondition.js';
 
 console.log('=== RUNNING MACRO RECORDER TEST SUITE ===\n');
 let n = 0;
@@ -58,7 +59,7 @@ await t('records a login flow: hashed descriptors, value REFERENCES, real postco
   assert.deepStrictEqual(c.body.steps[0].value_source, { kind: 'token_slot', type: 'NAME', ordinal: 1 });
   assert.deepStrictEqual(c.body.steps[1].value_source, { kind: 'token_slot', type: 'PASSWORD', ordinal: 1 });
   assert.deepStrictEqual(c.body.steps[0].post, [{ kind: 'field_filled' }]);
-  assert.deepStrictEqual(c.body.steps[2].post[0], { kind: 'pathname_is', pathname: '/home' });
+  assert.deepStrictEqual(c.body.steps[2].post[0], { kind: 'pathname_is', pathname_hmac: await pathHmac(KEY, '/home') });
   assert.strictEqual(c.body.steps[1].target.sensitivity.type, 'PASSWORD');
   assert.deepStrictEqual(validateCandidateBody(c.body), { ok: true });
   assert.deepStrictEqual(c.lines, ['Enter [NAME]', 'Enter [PASSWORD]', 'Click "Sign in"']);
@@ -191,7 +192,7 @@ await t('survives a page navigation: serialize -> JSON -> restore on the NEW pag
   await r2.completeStep({ doc: e2.doc, win: e2.win, el: null });
   const c = r2.candidate();
   assert.strictEqual(c.body.steps.length, 2);
-  assert.deepStrictEqual(c.body.steps[1].post[0], { kind: 'pathname_is', pathname: '/home' });
+  assert.deepStrictEqual(c.body.steps[1].post[0], { kind: 'pathname_is', pathname_hmac: await pathHmac(KEY, '/home') });
   assert.deepStrictEqual(validateCandidateBody(c.body), { ok: true });
 });
 

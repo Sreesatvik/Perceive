@@ -2,7 +2,7 @@
 // and deterministic polling. "The click returned" is never evidence.
 import assert from 'assert';
 import { JSDOM } from 'jsdom';
-import { pathnameTemplate, pageSignature, targetState, derivePostconditions, checkPostconditions, waitForPostconditions } from '../src/macro/postcondition.js';
+import { pathnameTemplate, pathHmac, pageSignature, targetState, derivePostconditions, checkPostconditions, waitForPostconditions } from '../src/macro/postcondition.js';
 import { randomKeyHex, hmacHex } from '../src/macro/hmac.js';
 
 console.log('=== RUNNING MACRO POSTCONDITION TEST SUITE ===\n');
@@ -32,7 +32,8 @@ await t('pathnameTemplate generalizes ids, keeps words, bounds length, refuses o
 await t('pageSignature: hashed names only, hidden elements excluded, no raw text', async () => {
   const p = mk('<h1>Welcome Jane Doe</h1><button>Pay</button><button style="display:none">Secret hidden</button><button style="opacity:0">Faded</button><a href="/x">Go</a>');
   const s = await sig(p);
-  assert.strictEqual(s.pathname, '/login');
+  assert.strictEqual(s.pathname, await pathHmac(KEY, '/login'));
+  assert.ok(!JSON.stringify(s.pathname).includes('login'));
   assert.ok(s.items.has(`heading|h1|${await H('welcome jane doe')}`));
   assert.ok(s.items.has(`button|button|${await H('pay')}`));
   assert.ok(!s.items.has(`button|button|${await H('secret hidden')}`));
@@ -45,7 +46,7 @@ const step = (o) => ({ type: 'click', targetTag: 'button', targetRole: 'button',
 const T = (o = {}) => ({ connected: true, visible: true, expanded: null, ...o });
 
 await t('derive: typing => field_filled; native select typed => select_shows; select_custom => select_shows; scroll/wait => none', async () => {
-  const e = { pathname: '/', items: new Map() };
+  const e = { pathname: 'a'.repeat(64), items: new Map() };
   assert.deepStrictEqual(derivePostconditions(step({ type: 'type', targetTag: 'input' }), e, e, T(), T()), [{ kind: 'field_filled' }]);
   assert.deepStrictEqual(derivePostconditions(step({ type: 'type', targetTag: 'select' }), e, e, T(), T()), [{ kind: 'select_shows' }]);
   assert.deepStrictEqual(derivePostconditions(step({ type: 'select_custom' }), e, e, T(), T()), [{ kind: 'select_shows' }]);
@@ -55,35 +56,35 @@ await t('derive: typing => field_filled; native select typed => select_shows; se
 });
 
 await t('derive: a click that navigated => pathname_is (generalized), regardless of other noise', async () => {
-  const before = { pathname: '/login', items: new Map() };
-  const after = { pathname: '/users/:id/home', items: new Map([['heading|h1|x', { role: 'heading', tag: 'h1', name_hmac: 'b'.repeat(64) }]]) };
+  const before = { pathname: 'a'.repeat(64), items: new Map() };
+  const after = { pathname: 'b'.repeat(64), items: new Map([['heading|h1|x', { role: 'heading', tag: 'h1', name_hmac: 'b'.repeat(64) }]]) };
   const p = derivePostconditions(step(), before, after, T(), T());
-  assert.deepStrictEqual(p[0], { kind: 'pathname_is', pathname: '/users/:id/home' });
+  assert.deepStrictEqual(p[0], { kind: 'pathname_is', pathname_hmac: 'b'.repeat(64) });
 });
 
 await t('derive: dropdown opened => expanded_state; modal closed (target gone) => element_gone', async () => {
-  const e = { pathname: '/p', items: new Map() };
+  const e = { pathname: 'a'.repeat(64), items: new Map() };
   assert.deepStrictEqual(derivePostconditions(step(), e, e, T({ expanded: false }), T({ expanded: true })), [{ kind: 'expanded_state', expanded: true }]);
   const gone = derivePostconditions(step(), e, e, T({ visible: true }), T({ visible: false, connected: false }));
   assert.deepStrictEqual(gone, [{ kind: 'element_gone', role: 'button', tag: 'button', name_hmac: 'a'.repeat(64) }]);
 });
 
 await t('derive: new heading/dialog/alert appearing is preferred evidence; weak new controls only if nothing else', async () => {
-  const before = { pathname: '/p', items: new Map() };
+  const before = { pathname: 'a'.repeat(64), items: new Map() };
   const items = new Map([
     ['button|button|w', { role: 'button', tag: 'button', name_hmac: 'c'.repeat(64) }],
     ['heading|h2|s', { role: 'heading', tag: 'h2', name_hmac: 'd'.repeat(64) }],
     ['dialog|div|t', { role: 'dialog', tag: 'div', name_hmac: 'e'.repeat(64) }],
   ]);
-  const p = derivePostconditions(step(), before, { pathname: '/p', items }, T(), T());
+  const p = derivePostconditions(step(), before, { pathname: 'a'.repeat(64), items }, T(), T());
   assert.deepStrictEqual(p.map((x) => x.role).sort(), ['dialog', 'heading']);
   assert.ok(p.length <= 3);
-  const weakOnly = derivePostconditions(step(), before, { pathname: '/p', items: new Map([['button|button|w', { role: 'button', tag: 'button', name_hmac: 'c'.repeat(64) }]]) }, T(), T());
+  const weakOnly = derivePostconditions(step(), before, { pathname: 'a'.repeat(64), items: new Map([['button|button|w', { role: 'button', tag: 'button', name_hmac: 'c'.repeat(64) }]]) }, T(), T());
   assert.strictEqual(weakOnly.length, 1);
 });
 
 await t('derive: NO observable change => NO postcondition ("the click returned" is not evidence)', async () => {
-  const e = { pathname: '/p', items: new Map([['button|button|x', { role: 'button', tag: 'button', name_hmac: 'c'.repeat(64) }]]) };
+  const e = { pathname: 'a'.repeat(64), items: new Map([['button|button|x', { role: 'button', tag: 'button', name_hmac: 'c'.repeat(64) }]]) };
   assert.deepStrictEqual(derivePostconditions(step(), e, e, T(), T()), []);
 });
 
@@ -120,8 +121,8 @@ await t('check pathname_is / expanded_state', async () => {
   const p = mk('<button id="b" aria-expanded="false">x</button>', 'https://example.com/users/4242/home');
   const b = p.doc.getElementById('b');
   const c = (post) => checkPostconditions(post, { doc: p.doc, win: p.win, keyHex: KEY, targetEl: b });
-  assert.deepStrictEqual(await c([{ kind: 'pathname_is', pathname: '/users/:id/home' }]), []);
-  assert.deepStrictEqual(await c([{ kind: 'pathname_is', pathname: '/users/:id/login' }]), ['pathname_is']);
+  assert.deepStrictEqual(await c([{ kind: 'pathname_is', pathname_hmac: await pathHmac(KEY, '/users/4242/home') }]), []);
+  assert.deepStrictEqual(await c([{ kind: 'pathname_is', pathname_hmac: await pathHmac(KEY, '/users/:id/login') }]), ['pathname_is']);
   assert.deepStrictEqual(await c([{ kind: 'expanded_state', expanded: true }]), ['expanded_state']);
   b.setAttribute('aria-expanded', 'true');
   assert.deepStrictEqual(await c([{ kind: 'expanded_state', expanded: true }]), []);
@@ -138,10 +139,27 @@ await t('check element_appeared / element_gone against the live DOM', async () =
   assert.deepStrictEqual(await c([dash, modalGone]), []);
 });
 
+await t('CAUSAL: an element that was ALREADY present/expanded before the step is not evidence the step worked', async () => {
+  const p = mk('<h1>Dashboard</h1><div id="modal" role="dialog" aria-label="Terms">t</div><button id="b" aria-expanded="true">x</button>');
+  const b = p.doc.getElementById('b');
+  const before = { keys: new Set([...(await sig(p)).items.keys()]), expanded: true };
+  const appeared = { kind: 'element_appeared', role: 'heading', tag: 'h1', name_hmac: await H('dashboard') };
+  const gone = { kind: 'element_gone', role: 'dialog', tag: 'div', name_hmac: await H('nothing here') };
+  const exp = { kind: 'expanded_state', expanded: true };
+  const c = (post, bf) => checkPostconditions(post, { doc: p.doc, win: p.win, keyHex: KEY, targetEl: b, before: bf });
+  assert.deepStrictEqual(await c([appeared, exp], null), [], 'without a before-state the plain state check holds');
+  assert.deepStrictEqual(await c([appeared, exp], before), ['element_appeared', 'expanded_state'], 'no-op click: pre-existing state must NOT count');
+  const beforeGone = { keys: new Set(), expanded: false };
+  assert.deepStrictEqual(await c([gone], beforeGone), ['element_gone'], 'absent before AND after is not a disappearance');
+  // a real transition passes
+  const empty = { keys: new Set(), expanded: false };
+  assert.deepStrictEqual(await c([appeared, exp], empty), []);
+});
+
 await t('ALL postconditions must hold (conjunction); an unknown kind never holds', async () => {
   const p = mk('<input id="a" value="x">');
   const ctx = { doc: p.doc, win: p.win, keyHex: KEY, targetEl: p.doc.getElementById('a') };
-  assert.deepStrictEqual(await checkPostconditions([{ kind: 'field_filled' }, { kind: 'pathname_is', pathname: '/nope' }], ctx), ['pathname_is']);
+  assert.deepStrictEqual(await checkPostconditions([{ kind: 'field_filled' }, { kind: 'pathname_is', pathname_hmac: 'e'.repeat(64) }], ctx), ['pathname_is']);
   assert.deepStrictEqual(await checkPostconditions([{ kind: 'totally_made_up' }], ctx), ['totally_made_up']);
 });
 

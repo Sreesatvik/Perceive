@@ -8,6 +8,7 @@
 
 import { hmacHex } from './hmac.js';
 import { normalizeName } from './descriptor.js';
+import { ARIA_ROLES, HTML_TAGS } from './schema.js';
 import { isElementVisible } from '../content/visibility.js';
 
 const MAX_ITEMS = 300;
@@ -56,14 +57,16 @@ export async function pageSignature(doc, win, keyHex) {
     const name = nameOf(el);
     if (!name) continue;
     const role = roleOf(el);
-    if (!/^[a-z][a-z-]{0,29}$/.test(role)) continue;
     const tag = el.tagName.toLowerCase();
-    if (!/^[a-z][a-z0-9-]{0,19}$/.test(tag)) continue;
+    if (!ARIA_ROLES.has(role) || !HTML_TAGS.has(tag)) continue;
     const name_hmac = await hmacHex(keyHex, `name|${name}`);
     items.set(`${role}|${tag}|${name_hmac}`, { role, tag, name_hmac });
   }
-  return { pathname: pathnameTemplate(win.location.pathname), items };
+  return { pathname: await pathHmac(keyHex, win.location.pathname), items };
 }
+
+/** Keyed hash of the generalized pathname (a path can carry tokens/usernames: never stored plain). */
+export const pathHmac = (keyHex, pathname) => hmacHex(keyHex, `path|${pathnameTemplate(pathname)}`);
 
 const expandedOf = (el) => {
   const v = el && el.getAttribute ? el.getAttribute('aria-expanded') : null;
@@ -93,7 +96,7 @@ export function derivePostconditions(step, before, after, tBefore, tAfter) {
   if (step.type !== 'click') return [];
 
   const post = [];
-  if (before.pathname !== after.pathname) post.push({ kind: 'pathname_is', pathname: after.pathname });
+  if (before.pathname !== after.pathname) post.push({ kind: 'pathname_is', pathname_hmac: after.pathname });
   if (tBefore.expanded !== null && tAfter.expanded !== null && tBefore.expanded !== tAfter.expanded) post.push({ kind: 'expanded_state', expanded: tAfter.expanded });
   if (tBefore.visible && !tAfter.visible && step.targetNameHmac) {
     post.push({ kind: 'element_gone', role: step.targetRole, tag: step.targetTag, name_hmac: step.targetNameHmac });
@@ -131,7 +134,7 @@ function selectShows(el, expected) {
  * Checks ONE set of postconditions right now.
  * @returns {Promise<string[]>} kinds that do NOT hold (empty = all hold)
  */
-export async function checkPostconditions(list, { doc, win, keyHex, targetEl, expectedValue, expectedIsSensitive }) {
+export async function checkPostconditions(list, { doc, win, keyHex, targetEl, expectedValue, expectedIsSensitive, before = null }) {
   const failed = [];
   let sig = null;
   for (const p of list) {
@@ -146,16 +149,18 @@ export async function checkPostconditions(list, { doc, win, keyHex, targetEl, ex
         ok = selectShows(targetEl, expectedValue);
         break;
       case 'pathname_is':
-        ok = pathnameTemplate(win.location.pathname) === p.pathname;
+        ok = (await pathHmac(keyHex, win.location.pathname)) === p.pathname_hmac;
         break;
       case 'expanded_state':
         ok = !!targetEl && targetEl.isConnected && expandedOf(targetEl) === p.expanded;
+        if (ok && before) ok = before.expanded !== p.expanded;          // must be a CHANGE caused by the step, not a pre-existing state
         break;
       case 'element_appeared':
       case 'element_gone': {
         sig = sig || await pageSignature(doc, win, keyHex);
         const present = sig.items.has(`${p.role}|${p.tag}|${p.name_hmac}`);
         ok = p.kind === 'element_appeared' ? present : !present;
+        if (ok && before) ok = before.keys.has(`${p.role}|${p.tag}|${p.name_hmac}`) === (p.kind === 'element_gone');   // must be a transition, not pre-existing
         break;
       }
       default: ok = false;

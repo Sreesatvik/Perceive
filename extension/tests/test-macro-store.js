@@ -12,12 +12,12 @@ async function t(name, fn) {
 }
 
 const H = (c) => c.repeat(64);
-const desc = () => ({ tag: 'input', role: 'textbox', input_type: 'text', name_attr: 'user', stable_id: null, name_hmac: H('a'),
+const desc = () => ({ tag: 'input', role: 'textbox', input_type: 'text', name_attr_hmac: H('e'), stable_id_hmac: null, name_hmac: H('a'),
   ctx: { form_hmac: H('b'), landmark_role: 'form', landmark_hmac: H('c') }, sensitivity: { is_sensitive: false, type: null } });
 const body = (fp = H('d'), o = {}) => ({ origin: 'https://example.com', task_fp: fp, created_at: 0,
   steps: [
-    { i: 0, type: 'type', precondition: { pathname: '/login' }, target: desc(), value_source: { kind: 'token_slot', type: 'NAME', ordinal: 1 }, post: [{ kind: 'field_filled' }] },
-    { i: 1, type: 'click', precondition: { pathname: '/login' }, target: { ...desc(), tag: 'button', role: 'button', input_type: 'submit', name_attr: null }, value_source: null, post: [{ kind: 'pathname_is', pathname: '/home' }] },
+    { i: 0, type: 'type', precondition: { pathname_hmac: H('f') }, target: desc(), value_source: { kind: 'token_slot', type: 'NAME', ordinal: 1 }, post: [{ kind: 'field_filled' }] },
+    { i: 1, type: 'click', precondition: { pathname_hmac: H('f') }, target: { ...desc(), tag: 'button', role: 'button', input_type: 'submit', name_attr_hmac: null }, value_source: null, post: [{ kind: 'pathname_is', pathname_hmac: H('9') }] },
   ], ...o });
 const fp = (i) => i.toString(16).padStart(64, '0');
 
@@ -130,7 +130,7 @@ await t('tampered macro (integrity HMAC mismatch) is dropped, reported and purge
   await store.put(A, body());
   const k = 'perceive.macro.v1.' + A;
   const entry = storage.data.get(k);
-  entry.macros[0].steps[1].post[0].pathname = '/attacker';       // edit a step without the key
+  entry.macros[0].steps[1].post[0].pathname_hmac = H('0');       // edit a step without the key
   const res = await store.lookup(A, H('d'));
   assert.strictEqual(res.macro, null);
   assert.strictEqual(res.dropped, 1);

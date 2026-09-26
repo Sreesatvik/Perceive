@@ -43,10 +43,10 @@ const data = new Map();
 const storage = { async get(k) { const o = {}; for (const key of (Array.isArray(k) ? k : [k])) if (data.has(key)) o[key] = JSON.parse(JSON.stringify(data.get(key))); return o; },
   async set(o) { for (const [k, v] of Object.entries(o)) data.set(k, JSON.parse(JSON.stringify(v))); }, async remove(k) { for (const key of (Array.isArray(k) ? k : [k])) data.delete(key); } };
 const store = createMacroStore({ storage });
-const d = () => ({ tag: 'input', role: 'textbox', input_type: 'text', name_attr: 'user', stable_id: null, name_hmac: H('a'), ctx: { form_hmac: H('b'), landmark_role: 'form', landmark_hmac: H('c') }, sensitivity: { is_sensitive: false, type: null } });
+const d = () => ({ tag: 'input', role: 'textbox', input_type: 'text', name_attr_hmac: H('e'), stable_id_hmac: null, name_hmac: H('a'), ctx: { form_hmac: H('b'), landmark_role: 'form', landmark_hmac: H('c') }, sensitivity: { is_sensitive: false, type: null } });
 for (let i = 0; i < 20; i++) {
   await store.put('https://example.com', { origin: 'https://example.com', task_fp: i.toString(16).padStart(64, '0'), created_at: 0,
-    steps: Array.from({ length: 10 }, (_, k) => ({ i: k, type: 'type', precondition: { pathname: '/login' }, target: d(), value_source: { kind: 'token_slot', type: 'NAME', ordinal: 1 }, post: [{ kind: 'field_filled' }] })) });
+    steps: Array.from({ length: 10 }, (_, k) => ({ i: k, type: 'type', precondition: { pathname_hmac: H('f') }, target: d(), value_source: { kind: 'token_slot', type: 'NAME', ordinal: 1 }, post: [{ kind: 'field_filled' }] })) });
 }
 results['store.lookup (20 macros x 10 steps, validate + integrity HMAC each; in-memory storage)'] = await time(50, () => store.lookup('https://example.com', (7).toString(16).padStart(64, '0')));
 

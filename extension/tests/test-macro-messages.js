@@ -13,10 +13,10 @@ async function t(name, fn) {
 
 const EXT = 'extension-id-123';
 const H = (c) => c.repeat(64);
-const desc = () => ({ tag: 'input', role: 'textbox', input_type: 'text', name_attr: 'user', stable_id: null, name_hmac: H('a'),
+const desc = () => ({ tag: 'input', role: 'textbox', input_type: 'text', name_attr_hmac: H('e'), stable_id_hmac: null, name_hmac: H('a'),
   ctx: { form_hmac: H('b'), landmark_role: 'form', landmark_hmac: H('c') }, sensitivity: { is_sensitive: false, type: null } });
 const body = (fp = H('d')) => ({ origin: 'https://example.com', task_fp: fp, created_at: 0, steps: [
-  { i: 0, type: 'type', precondition: { pathname: '/login' }, target: desc(), value_source: { kind: 'token_slot', type: 'NAME', ordinal: 1 }, post: [{ kind: 'field_filled' }] }] });
+  { i: 0, type: 'type', precondition: { pathname_hmac: H('f') }, target: desc(), value_source: { kind: 'token_slot', type: 'NAME', ordinal: 1 }, post: [{ kind: 'field_filled' }] }] });
 
 const senderFor = (url, over = {}) => ({ id: EXT, frameId: 0, tab: { id: 1, url }, url, ...over });
 const A = senderFor('https://example.com/login?x=1#frag');
