@@ -6,11 +6,18 @@
 // no layout, so rect-based checks would always report "hidden" there.
 export function isElementVisible(el, win = window) {
   if (!el) return false;
-  const style = win.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden') return false;
+  
+  // Traverse ancestors to check for hidden parents (since jsdom lacks layout/offsetParent)
+  let current = el;
+  while (current && current.nodeType === 1) {
+    const parentStyle = win.getComputedStyle(current);
+    if (parentStyle.display === 'none' || parentStyle.visibility === 'hidden') return false;
+    const parentOpacity = parseFloat(parentStyle.opacity);
+    if (Number.isFinite(parentOpacity) && parentOpacity <= 0.05) return false;
+    current = current.parentNode;
+  }
 
-  const opacity = parseFloat(style.opacity);
-  if (Number.isFinite(opacity) && opacity <= 0.05) return false;              // opacity: 0
+  const style = win.getComputedStyle(el);
   // Only a resolved px value is trusted (Chrome always resolves computed sizes
   // to px; unresolved units like "2em" must not be misread as tiny).
   const fontSize = /px\s*$/.test(style.fontSize) ? parseFloat(style.fontSize) : NaN;

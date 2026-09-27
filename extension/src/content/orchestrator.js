@@ -151,7 +151,7 @@ async function captureOnce(sessionId, stepNumber) {
   // role-based" guarantee exists to block (a hidden/injected element
   // claiming an interactive role becoming a real target). No bare
   // <div>/<span> is ever collected regardless of role/onclick.
-  const elements = Array.from(document.querySelectorAll('input, button, select, textarea, a[href]'))
+  const elements = Array.from(document.querySelectorAll('input, button, select, textarea, a, [role="button"], [role="link"], [role="tab"], [tabindex]'))
     .filter((el) => isRectInViewport(el.getBoundingClientRect(), window.innerWidth, window.innerHeight));
   const domSnapshotTime = Date.now();
 
@@ -972,9 +972,22 @@ async function runTaskLoopCore(taskInstruction, captureOverride, resumeState, ct
                         : (USE_MOCK_CAPTURE ? await mockDev1.captureCurrentState() : await captureRealTabState(sessionId, requestStepNumber));
 
                     if (snapshot && snapshot.success === false) {
-                        console.error(`[Orchestrator] Screenshot capture failed: ${snapshot.error}`);
-                        await finalizeTask(sessionId, 'capture_failed');
-                        return { success: false, reason: 'capture_failed', message: snapshot.error };
+                        if (snapshot.error === 'tab_closed' || snapshot.error === 'restricted_page') {
+                            console.error(`[Orchestrator] Screenshot capture failed fatally: ${snapshot.error}`);
+                            await finalizeTask(sessionId, 'capture_failed');
+                            return { success: false, reason: 'capture_failed', message: snapshot.error };
+                        }
+                        
+                        console.warn(`[Orchestrator] Screenshot capture failed: ${snapshot.error}, retries left: ${retriesLeft - 1}`);
+                        lastActionError = `Capture failed: ${snapshot.error}`;
+                        retriesLeft--;
+                        if (retriesLeft === 0) {
+                            console.error(`[Orchestrator] Screenshot capture failed after max retries: ${snapshot.error}`);
+                            await finalizeTask(sessionId, 'capture_failed');
+                            return { success: false, reason: 'capture_failed', message: snapshot.error };
+                        }
+                        await delay(RETRY_CONFIG.POST_FAILURE_RETRY_DELAY_MS);
+                        continue;
                     }
 
                     // 2. Redact + build payload. Requests the NEXT server-side

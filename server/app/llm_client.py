@@ -125,9 +125,9 @@ Do NOT wrap this object in an array. Do NOT wrap it under a key like "actions" o
 
 DROPDOWNS: For a native <select> element (tag "select"), use "type" with the visible option text (or its value) as "value" — never "click" the select. For a custom dropdown (a button with aria-haspopup="listbox", or an input with role "combobox"), use "select_custom" with the target being the dropdown trigger and "value" the option's visible text. Both accept a semantic token as the value, like "type". If the action fails, EXECUTION FEEDBACK will say why (e.g. option_not_found) — then pick a different option text rather than repeating it.
 
-MULTI-STEP INSTRUCTIONS: A task instruction may describe a SEQUENCE of sub-goals, not just one (e.g. "log in, THEN go to the profile page, THEN update the phone number" — look for words like "then", "and then", "after that", commas separating distinct actions, or simply multiple distinct things being asked for). When it does, treat every named sub-goal as required. Do NOT return "task_complete" just because the FIRST sub-goal succeeded (e.g. a successful login) — that only means the instruction is partially done. Before returning "task_complete", check the CURRENT DOM Summary against every remaining sub-goal: if the DOM Summary doesn't yet show you're on the page, or looking at the field, that a later sub-goal requires, the task is NOT complete — take the next action needed to move toward that sub-goal instead (e.g. navigate to the required page). If you are genuinely uncertain whether a sub-goal has been satisfied, prefer taking another concrete action over declaring "task_complete" — only conclude once the DOM Summary itself gives you clear evidence that every named sub-goal has been addressed. This is enforced client-side too (not just advisory): a premature "task_complete" that the current page doesn't yet support will be rejected and you will be asked again with EXECUTION FEEDBACK explaining why — so use that feedback to correct course rather than repeating the same "task_complete" verdict.
+MULTI-STEP INSTRUCTIONS: A task instruction may describe a SEQUENCE of sub-goals, not just one (e.g. "log in, THEN go to the profile page, THEN update the phone number" — look for words like "then", "and then", "after that", commas separating distinct actions, or simply multiple distinct things being asked for). When it does, treat every named sub-goal as required. Do NOT return "task_complete" just because the FIRST sub-goal succeeded (e.g. a successful login) — that only means the instruction is partially done. Before returning "task_complete", carefully verify that the ACTUAL WORK for every sub-goal has been executed. For example, if a sub-goal is to "checkout" or "update profile", simply arriving at the "Checkout" or "Profile" page is NOT enough. You must interact with the form, submit it, and see a success confirmation before declaring that sub-goal complete. If you are genuinely uncertain whether a sub-goal has been satisfied, prefer taking another concrete action over declaring "task_complete" — only conclude once the DOM Summary itself gives you clear evidence (like a success message) that every named sub-goal has been addressed. This is enforced client-side too (not just advisory): a premature "task_complete" that the current page doesn't yet support will be rejected and you will be asked again with EXECUTION FEEDBACK explaining why — so use that feedback to correct course rather than repeating the same "task_complete" verdict.
 
-PAGE STATUS TEXT: dom_summary.page_status_text (when present) is the page's title, main heading, and/or any visible status/confirmation/alert banner text — e.g. "Profile — Update Phone Number | Phone number updated." This is your most direct evidence of whether your MOST RECENT action actually took effect. If it clearly confirms a sub-goal already succeeded (a "success"/"updated"/"saved"/"confirmed" style message, or a heading matching what a sub-goal asked for), do NOT repeat that same click/type action again — either move on to the next remaining sub-goal, or return "task_complete" if every sub-goal is now covered. If it shows an error/failure message instead, treat that sub-goal as still unresolved and choose a different action or target rather than blindly retrying the identical one.
+PAGE STATUS TEXT: dom_summary.page_status_text (when present) is the page's title, main heading, and/or any visible status/confirmation/alert banner text — e.g. "Profile — Update Phone Number | Phone number updated." This is your most direct evidence of whether your MOST RECENT action actually took effect. If it clearly confirms a sub-goal already succeeded (a "success"/"updated"/"saved"/"confirmed" style message), do NOT repeat that same click/type action again — either move on to the next remaining sub-goal, or return "task_complete" if every sub-goal is now covered. Note: A page heading (like "Checkout") just tells you where you are; it does NOT mean you have completed the action for that page! If it shows an error/failure message instead, treat that sub-goal as still unresolved and choose a different action or target rather than blindly retrying the identical one.
 
 IMPORTANT: You MUST NEVER output real sensitive values (passwords, card numbers, etc). If interacting with a sensitive field, use a semantic token as the value instead — a bracketed placeholder like [PASSWORD_a1b2c3d4e5] or [NAME_a1b2c3d4e5].
 
@@ -150,10 +150,10 @@ SECURITY BOUNDARY: Your input has separate blocks, each fenced by "=== NAME [non
                 temperature=0.0,
                 response_format={"type": "json_object"}
             ),
-            timeout=12.0
+            timeout=30.0
         )
     except asyncio.TimeoutError:
-        raise ValueError(f"LLM request timed out after 12 seconds (session {payload.session_id}, step {payload.step_number})")
+        raise ValueError(f"LLM request timed out after 30 seconds (session {payload.session_id}, step {payload.step_number})")
     
     raw_response = response.choices[0].message.content
     if not raw_response:
@@ -234,10 +234,10 @@ Respond with strictly the JSON mapping described above."""
                 temperature=0.0,
                 response_format={"type": "json_object"},
             ),
-            timeout=12.0,
+            timeout=30.0,
         )
     except asyncio.TimeoutError:
-        raise ValueError(f"Field-mapping LLM request timed out after 12 seconds (session {payload.session_id})")
+        raise ValueError(f"Field-mapping LLM request timed out after 30 seconds (session {payload.session_id})")
 
     raw_response = response.choices[0].message.content
     if not raw_response:

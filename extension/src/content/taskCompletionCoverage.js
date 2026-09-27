@@ -37,10 +37,24 @@ const INSTRUCTION_COVERAGE_STOPWORDS = new Set([
  * @returns {string|null} a warning message, or null if nothing looks uncovered
  */
 export function checkInstructionCoverageAgainstDom(taskInstruction, domSummary) {
-  const segments = (taskInstruction || '')
-    .split(/\b(?:then|and then|after that)\b|,/i)
+  const rawSegments = (taskInstruction || '')
+    .split(/\b(?:then|and then|after that)\b|,|;/i)
     .map((s) => s.trim())
     .filter(Boolean);
+
+  const segments = [];
+  const ACTION_VERBS = /\b(?:log|sign|go|update|set|click|type|enter|use|checkout|fill|proceed|submit|pay|buy)\b/i;
+  for (const s of rawSegments) {
+    if (segments.length === 0) {
+      segments.push(s);
+    } else {
+      if (ACTION_VERBS.test(s)) {
+        segments.push(s);
+      } else {
+        segments[segments.length - 1] += ', ' + s;
+      }
+    }
+  }
 
   // A single segment means this wasn't phrased as a multi-step instruction
   // in any way this heuristic can detect — nothing to check.

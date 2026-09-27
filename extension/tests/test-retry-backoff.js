@@ -56,7 +56,8 @@ async function withFreshOrchestrator(fn) {
   global.document = dom.window.document;
   global.MutationObserver = dom.window.MutationObserver;
   global.CustomEvent = dom.window.CustomEvent;
-  global.performance = dom.window.performance || global.performance;
+  const originalPerformance = global.performance;
+  global.performance = dom.window.performance || originalPerformance;
   global.CSS = dom.window.CSS || { escape: (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, '\\$&') };
   global.window.__PERCEIVE_TEST_MODE__ = true;
   // orchestrator.js unconditionally registers a chrome.runtime.onMessage
@@ -78,6 +79,7 @@ async function withFreshOrchestrator(fn) {
     delete global.CustomEvent;
     delete global.CSS;
     delete global.chrome;
+    global.performance = originalPerformance;
   }
 }
 
@@ -106,6 +108,49 @@ await runTestCase('retry-after-thrown-error waits at least RETRY_CONFIG.POST_FAI
         `capture attempt ${i + 1} fired only ${gap}ms after attempt ${i} — must wait at least ${RETRY_CONFIG.POST_FAILURE_RETRY_DELAY_MS}ms (this is exactly the bug: retrying faster than Chrome's capture quota)`
       );
     }
+  });
+});
+
+await runTestCase('transient capture failure retries and succeeds on subsequent attempt', async () => {
+  await withFreshOrchestrator(async (mod) => {
+    // Mock document.createElement so redactedCanvas doesn't throw null in JSDOM
+    const origCreateElement = document.createElement.bind(document);
+    document.createElement = (tag) => {
+      if (tag.toLowerCase() === 'canvas') return validMockCanvas;
+      return origCreateElement(tag);
+    };
+
+    const validMockCanvas = {
+      getContext: () => ({
+        fillRect: () => {}, clearRect: () => {}, drawImage: () => {},
+        getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+      }),
+      toDataURL: () => 'data:image/png;base64,' + 'A'.repeat(150),
+      width: 100, height: 100
+    };
+
+    let captureAttempts = 0;
+    const captureOverride = async () => {
+      captureAttempts++;
+      if (captureAttempts === 1) {
+        return { success: false, error: 'transient_capture_error' };
+      }
+      return { elements: [], canvas: validMockCanvas };
+    };
+
+    global.window.__mockBackendResponse = (stepNumber, payload) => {
+      return {
+        action: { type: 'task_complete' }
+      };
+    };
+
+    const result = await mod.runTaskLoop('dummy task', captureOverride);
+
+    document.createElement = origCreateElement;
+    delete global.window.__mockBackendResponse;
+
+    assert.strictEqual(result.success, true, 'Task should succeed after recovering from transient capture error');
+    assert.strictEqual(captureAttempts, 2, 'Should have attempted capture exactly twice');
   });
 });
 
